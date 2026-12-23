@@ -14,7 +14,10 @@
 - `handleDeepLink` is also asked about links in in-app and inbox messages.
 - Fixed: `identify()`, `logout()`, `setPushConsent()` and `track()` calls made one after the other could
   run out of order, so an event or a push choice could be recorded for the wrong user, or a user could
-  stay signed in after `logout()`. Quick `setPushEnabled()` calls now keep their order too.
+  stay signed in after `logout()`.
+- Fixed: `setPushEnabled(false)` called during a slow sign-in was lost if the app closed before the
+  sign-in finished, so the device could keep getting pushes. The choice is now saved at once, and of
+  several quick calls the last one wins.
 - Fixed: on iOS, an event lost all its properties when one of them held half an emoji, as cutting a
   string can leave.
 - Fixed: the same function added twice as a notification listener counted once, so removing one

@@ -42,8 +42,6 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     private var inboxListener: KiroraListenerRegistration?
     /// Set once the bridge tears the module down: a setup still finishing then installs nothing.
     private var invalidated = false
-    /// The latest `setPushEnabled`: the next one waits for it.
-    private var pushChange: Task<Void, Never>?
     /// Asks waiting for JavaScript's answer: whether a link was opened, or a push is shown.
     private var pending: [String: (answer: CheckedContinuation<Bool, Never>, fallback: Bool)] = [:]
 
@@ -231,16 +229,8 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     @objc(setPushEnabled:resolver:rejecter:)
     func setPushEnabled(_ enabled: Bool, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
         guard let kirora = currentOrReject(reject) else { return }
-        // Queued here, not in a task: the app's last choice is the one that stays.
-        let change = locked { () -> Task<Void, Never> in
-            let previous = pushChange
-            let next = Task {
-                await previous?.value
-                await kirora.setPushEnabled(enabled)
-            }
-            pushChange = next
-            return next
-        }
+        // Not inside the task: the choice is saved now, so closing the app can't lose it.
+        let change = kirora.startSetPushEnabled(enabled)
         settle(reject) {
             await change.value
             resolve(nil)
