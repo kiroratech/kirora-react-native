@@ -1,5 +1,5 @@
 import { EMPTY_STATE, type KiroraBackend, type KiroraState } from './backend';
-import type { PushPermission, PushStatus } from './types';
+import type { KiroraInboxMessage, PushPermission, PushStatus } from './types';
 
 /**
  * Why there is no native SDK: not linked (Expo Go, a build made before installing), the web,
@@ -51,6 +51,26 @@ export class UnavailableBackend implements KiroraBackend {
     return () => undefined;
   }
   onNotificationReceived(): () => void {
+    return () => undefined;
+  }
+  pauseInApp(): void {}
+  resumeInApp(): void {}
+  openInbox(): void {}
+  closeInbox(): void {}
+  setInboxTheme(): void {}
+  openInboxMessage(): void {}
+  async showMessage(): Promise<void> {}
+  async getInboxMessages(): Promise<KiroraInboxMessage[]> {
+    return [];
+  }
+  async fetchNextInboxPage(): Promise<void> {}
+  async markInboxMessageRead(): Promise<void> {}
+  async markAllInboxMessagesRead(): Promise<void> {}
+  async deleteInboxMessage(): Promise<void> {}
+  onInAppEvent(): () => void {
+    return () => undefined;
+  }
+  onInboxChange(): () => void {
     return () => undefined;
   }
 }

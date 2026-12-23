@@ -1,18 +1,27 @@
 package io.kirora.reactnative
 
 import android.graphics.Color
+import android.util.Log
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.kirora.androidsdk.Kirora
 import com.kirora.androidsdk.KiroraInternalApi
 import com.kirora.androidsdk.model.AuthFailureReason
 import com.kirora.androidsdk.model.KiroraApiError
+import com.kirora.androidsdk.model.KiroraInAppAction
+import com.kirora.androidsdk.model.KiroraInAppEvent
+import com.kirora.androidsdk.model.KiroraInAppOptions
+import com.kirora.androidsdk.model.KiroraInboxButtonType
+import com.kirora.androidsdk.model.KiroraInboxMessage
+import com.kirora.androidsdk.model.KiroraInboxState
+import com.kirora.androidsdk.model.KiroraInboxTheme
 import com.kirora.androidsdk.model.KiroraOptions
 import com.kirora.androidsdk.model.KiroraPushOptions
 import com.kirora.androidsdk.model.LogLevel
@@ -20,6 +29,7 @@ import com.kirora.androidsdk.model.UserTokenError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -27,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,13 +48,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * `KiroraTokenRequest` event (answered through [resolveToken]), `handleDeepLink` and
  * `onForegroundNotification` with `KiroraDeepLink` and `KiroraForegroundNotification` (answered
  * through [resolveAnswer]; the SDK waits 1.5 s, then acts as if there were
- * no callback). `beforeSend` runs in JavaScript before [track] is called.
+ * no callback). `handleInAppAction` is told with `KiroraInAppAction`, and answers nothing.
+ * `beforeSend` runs in JavaScript before [track] is called.
  */
 @OptIn(KiroraInternalApi::class)
 class KiroraSdkModule(
     private val reactContext: ReactApplicationContext,
     /** Makes the maps sent to JavaScript; unit tests pass `::JavaOnlyMap`, which needs no native code. */
-    private val newMap: () -> WritableMap = Arguments::createMap
+    private val newMap: () -> WritableMap = Arguments::createMap,
+    /** The same for lists: `::JavaOnlyArray`. */
+    private val newArray: () -> WritableArray = Arguments::createArray
 ) : ReactContextBaseJavaModule(reactContext) {
 
     override fun getName() = "KiroraSdk"
@@ -54,15 +68,22 @@ class KiroraSdkModule(
     /** Asks waiting for JavaScript's answer: whether a link was opened, or a push is shown. */
     private val pendingAnswers = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
-    /** The current client and the notification events it sends, replaced as a whole by [swapClient]. */
+    /** The current client and the notification and in-app events it sends, replaced as a whole by [swapClient]. */
     private class Client(val kirora: Kirora) {
         var clicksOn = false
         var receivedOn = false
+        var inAppOn = false
+        var inboxOn = false
     }
 
     @Volatile
     private var client: Client? = null
-    private val kirora: Kirora? get() = client?.kirora
+    /** Internal for the unit tests. */
+    internal val kirora: Kirora? get() = client?.kirora
+
+    /** The app's `logLevel`, for this module's own logs. */
+    @Volatile
+    private var logLevel = LogLevel.ERROR
 
     /** Set by [invalidate]: a set-up still finishing must not install a client after it. */
     private var invalidated = false
@@ -72,6 +93,8 @@ class KiroraSdkModule(
 
     private val clickListener: (Map<String, String>) -> Unit = { data -> emit(CLICKED_EVENT, data.toWritableMap()) }
     private val receivedListener: (Map<String, String>) -> Unit = { data -> emit(RECEIVED_EVENT, data.toWritableMap()) }
+    private val inAppListener: (KiroraInAppEvent) -> Unit = { event -> emit(IN_APP_EVENT, event.toWritableMap()) }
+    private val inboxListener: (KiroraInboxState) -> Unit = { inbox -> emit(INBOX_EVENT, inbox.toWritableMap()) }
 
     @ReactMethod
     fun configure(options: ReadableMap, promise: Promise) {
@@ -79,8 +102,13 @@ class KiroraSdkModule(
         // after a failed set-up they reach no client. The new one starts with no notification
         // events: its JavaScript turns on what it listens for, and the SDK holds taps until then.
         swapClient(null)
+        logLevel = when (options.stringOrNull("logLevel")) {
+            "none" -> LogLevel.NONE
+            "debug" -> LogLevel.DEBUG
+            else -> LogLevel.ERROR
+        }
         try {
-            val provider: (suspend () -> String?)? =
+            val fetchUserToken: (suspend () -> String?)? =
                 if (options.getBoolean("hasTokenProvider")) ({ requestToken() }) else null
             val push = if (options.getBoolean("push")) pushOptions(options) else null
             options.stringOrNull("sdkVersion")?.let { Kirora.setWrapperSdk(SDK_NAME, it) }
@@ -96,18 +124,20 @@ class KiroraSdkModule(
                 reactContext.applicationContext,
                 KiroraOptions(
                     clientKey = options.stringOrNull("clientKey") ?: "",
-                    fetchUserToken = provider,
-                    onAuthenticationFailed = if (options.flag("hasAuthenticationFailedHandler")) ::authenticationFailed else null,
+                    fetchUserToken = fetchUserToken,
+                    onAuthenticationFailed = if (options.flag("hasAuthenticationFailedHandler")) ::sendAuthenticationFailed else null,
                     push = push,
                     requireTrackingConsent = options.getBoolean("requireTrackingConsent"),
                     trackSessions = options.getBoolean("trackSessions"),
                     trackAppLifecycle = options.getBoolean("trackAppLifecycle"),
-                    logLevel = when (options.stringOrNull("logLevel")) {
-                        "none" -> LogLevel.NONE
-                        "debug" -> LogLevel.DEBUG
-                        else -> LogLevel.ERROR
-                    },
-                    apiUrl = options.stringOrNull("apiUrl") ?: "https://api.kirora.io"
+                    logLevel = logLevel,
+                    apiUrl = options.stringOrNull("apiUrl") ?: "https://api.kirora.io",
+                    inApp = KiroraInAppOptions(enabled = options.flag("inApp", true), startPaused = options.flag("inAppStartPaused")),
+                    allowCustomHtml = options.flag("allowCustomHtml"),
+                    // Only when the app has one: without it, the SDK says such an action failed.
+                    handleInAppAction = if (options.flag("hasInAppActionHandler")) ::sendInAppAction else null,
+                    linkSchemes = options.stringSet("linkSchemes"),
+                    inboxTheme = options.mapOrNull("inboxTheme")?.let(::inboxTheme)
                 )
             )
             if (!swapClient(kirora)) {
@@ -135,12 +165,15 @@ class KiroraSdkModule(
 
     @ReactMethod
     fun track(name: String, propertiesJson: String) {
+        val kirora = kirora ?: return
         val properties = try {
             JSONObject(propertiesJson).toMap()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // Only the kind: a parser's message can quote the properties.
+            logError("$name is tracked without its properties: they can't be read (${e.javaClass.simpleName})")
             null
         }
-        kirora?.track(name, properties)
+        kirora.track(name, properties)
     }
 
     @ReactMethod
@@ -209,8 +242,8 @@ class KiroraSdkModule(
     private fun swapClient(next: Kirora?): Boolean {
         if (next != null && invalidated) return false
         client?.let { old ->
-            if (old.clicksOn) old.kirora.removeNotificationClickListener(clickListener)
-            if (old.receivedOn) old.kirora.removeForegroundNotificationListener(receivedListener)
+            setNotificationEvents(false, false)
+            setInAppEvents(false, false)
             old.kirora.destroy()
         }
         client = next?.let(::Client)
@@ -234,7 +267,8 @@ class KiroraSdkModule(
             } catch (e: CancellationException) {
                 promise.resolve(null)
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                logError("The state can't be read (${e.javaClass.simpleName})")
                 return@launch promise.resolve(null)
             }
             promise.resolve(newMap().apply {
@@ -264,6 +298,94 @@ class KiroraSdkModule(
         if (received != client.receivedOn) {
             client.receivedOn = received
             if (received) kirora.addForegroundNotificationListener(receivedListener) else kirora.removeForegroundNotificationListener(receivedListener)
+        }
+    }
+
+    @ReactMethod
+    fun pauseInApp() {
+        kirora?.pauseInApp()
+    }
+
+    @ReactMethod
+    fun resumeInApp() {
+        kirora?.resumeInApp()
+    }
+
+    @ReactMethod
+    fun showMessage(campaignId: String, promise: Promise) = withKirora(promise) { kirora ->
+        kirora.showMessage(campaignId)
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun openInbox() {
+        kirora?.openInbox()
+    }
+
+    @ReactMethod
+    fun closeInbox() {
+        kirora?.closeInbox()
+    }
+
+    /** Null goes back to the workspace's look. */
+    @ReactMethod
+    fun setInboxTheme(theme: ReadableMap?) {
+        kirora?.setInboxTheme(theme?.let(::inboxTheme))
+    }
+
+    @ReactMethod
+    fun getInboxMessages(promise: Promise) = withKirora(promise) { kirora ->
+        promise.resolve(kirora.getInboxMessages().toWritableArray())
+    }
+
+    @ReactMethod
+    fun fetchNextInboxPage(promise: Promise) = withKirora(promise) { kirora ->
+        kirora.fetchNextInboxPage()
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun markInboxMessageRead(messageId: String, read: Boolean, promise: Promise) = withKirora(promise) { kirora ->
+        kirora.markInboxMessageRead(messageId, read)
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun markAllInboxMessagesRead(promise: Promise) = withKirora(promise) { kirora ->
+        kirora.markAllInboxMessagesRead()
+        promise.resolve(null)
+    }
+
+    @ReactMethod
+    fun deleteInboxMessage(messageId: String, promise: Promise) = withKirora(promise) { kirora ->
+        kirora.deleteInboxMessage(messageId)
+        promise.resolve(null)
+    }
+
+    /** [button]: `primary`, `secondary`, or null for the message's own link. */
+    @ReactMethod
+    fun openInboxMessage(messageId: String, button: String?) {
+        kirora?.openInboxMessage(messageId, when (button) {
+            "primary" -> KiroraInboxButtonType.PRIMARY
+            "secondary" -> KiroraInboxButtonType.SECONDARY
+            else -> null
+        })
+    }
+
+    /** Starts or stops the `KiroraInAppEvent` / `KiroraInboxChange` events. */
+    @Synchronized
+    @ReactMethod
+    fun setInAppEvents(inApp: Boolean, inbox: Boolean) {
+        val client = client ?: return
+        val kirora = client.kirora
+        if (inApp != client.inAppOn) {
+            client.inAppOn = inApp
+            if (inApp) kirora.addInAppListener(inAppListener) else kirora.removeInAppListener(inAppListener)
+        }
+        if (inbox != client.inboxOn) {
+            client.inboxOn = inbox
+            // Attaching delivers the inbox as it is now.
+            if (inbox) kirora.addInboxListener(inboxListener) else kirora.removeInboxListener(inboxListener)
         }
     }
 
@@ -358,19 +480,29 @@ class KiroraSdkModule(
             withTimeoutOrNull(ANSWER_TIMEOUT_MS) { answer.await() } ?: fallback
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logError("$event was not asked (${e.javaClass.simpleName})")
             fallback
         } finally {
             pendingAnswers.remove(id)
         }
     }
 
-    private fun authenticationFailed(reason: AuthFailureReason) {
+    private fun sendAuthenticationFailed(reason: AuthFailureReason) {
         val wire = when (reason) {
             AuthFailureReason.FETCH_FAILED -> "fetch_failed"
             AuthFailureReason.REFUSED -> "refused"
         }
         emit(AUTHENTICATION_FAILED_EVENT, newMap().apply { putString("reason", wire) })
+    }
+
+    private fun sendInAppAction(action: KiroraInAppAction) {
+        emit(IN_APP_ACTION_EVENT, newMap().apply {
+            putString("action", action.action)
+            putString("value", action.value)
+            putString("messageId", action.messageId)
+            putString("dispatchId", action.dispatchId)
+        })
     }
 
     /**
@@ -382,9 +514,15 @@ class KiroraSdkModule(
         return try {
             reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java).emit(event, params)
             true
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            logError("$event did not reach JavaScript (${e.javaClass.simpleName})")
             false
         }
+    }
+
+    /** Under the native SDK's tag. Never event properties, message text or tokens. */
+    private fun logError(message: String) {
+        if (logLevel != LogLevel.NONE) Log.e(LOG_TAG, message)
     }
 
     private fun pushOptions(options: ReadableMap): KiroraPushOptions {
@@ -393,11 +531,13 @@ class KiroraSdkModule(
         val icon = options.stringOrNull("smallIcon")?.let { name ->
             resources.getIdentifier(name, "drawable", pkg).takeIf { it != 0 }
                 ?: resources.getIdentifier(name, "mipmap", pkg).takeIf { it != 0 }
+                ?: null.also { logError("push.smallIcon is ignored: there is no drawable or mipmap named $name") }
         }
         val color = options.stringOrNull("accentColor")?.let {
             try {
                 Color.parseColor(it)
             } catch (_: IllegalArgumentException) {
+                logError("push.accentColor is ignored: it must be a colour such as #FF5500")
                 null
             }
         }
@@ -414,13 +554,89 @@ class KiroraSdkModule(
         forEach { (k, v) -> map.putString(k, v) }
     }
 
+    private fun KiroraInAppEvent.toWritableMap() = newMap().also { map ->
+        map.putString("type", type.name.lowercase(Locale.ROOT))
+        map.putString("messageId", messageId)
+        map.putString("dispatchId", dispatchId)
+        map.putString("componentId", componentId)
+        map.putString("reason", reason)
+        map.putMap("extras", extras.toWritableMap())
+    }
+
+    private fun KiroraInboxState.toWritableMap() = newMap().also { map ->
+        map.putInt("unreadCount", unreadCount)
+        map.putArray("messages", messages.toWritableArray())
+        map.putBoolean("hasMore", hasMore)
+    }
+
+    private fun List<KiroraInboxMessage>.toWritableArray() = newArray().also { array ->
+        forEach { message -> array.pushMap(message.toWritableMap()) }
+    }
+
+    private fun KiroraInboxMessage.toWritableMap() = newMap().also { map ->
+        map.putString("messageId", messageId)
+        map.putString("dispatchId", dispatchId)
+        map.putString("title", title)
+        map.putString("body", body)
+        map.putString("iconUrl", iconUrl)
+        map.putString("imageUrl", imageUrl)
+        map.putString("actionUrl", actionUrl)
+        map.putArray("buttons", newArray().also { array ->
+            buttons.forEach { button ->
+                array.pushMap(newMap().apply {
+                    putString("title", button.title)
+                    putString("url", button.url)
+                })
+            }
+        })
+        // JavaScript writes the date, the same way for both platforms.
+        map.putDouble("sentAt", sentAt.toDouble())
+        map.putBoolean("read", read)
+        map.putBoolean("deletable", deletable)
+    }
+
+    /** From `inboxThemeToNative` (inApp.ts), which has checked the types; the SDK checks the values. */
+    private fun inboxTheme(theme: ReadableMap): KiroraInboxTheme {
+        val colors = LinkedHashMap<String, KiroraInboxTheme.Color>()
+        theme.mapOrNull("colors")?.let { givenColors ->
+            val names = givenColors.keySetIterator()
+            while (names.hasNextKey()) {
+                val name = names.nextKey()
+                val color = givenColors.mapOrNull(name) ?: continue
+                colors[name] = KiroraInboxTheme.Color(color.stringOrNull("light") ?: continue, color.stringOrNull("dark") ?: continue)
+            }
+        }
+        return KiroraInboxTheme(
+            colors = colors,
+            fontFamily = theme.stringOrNull("fontFamily"),
+            baseFontSize = theme.intOrNull("baseFontSize"),
+            borderRadius = theme.intOrNull("borderRadius"),
+            shadow = when (theme.stringOrNull("shadow")) {
+                "none" -> KiroraInboxTheme.Shadow.NONE
+                "small" -> KiroraInboxTheme.Shadow.SMALL
+                "large" -> KiroraInboxTheme.Shadow.LARGE
+                else -> null
+            },
+            mode = when (theme.stringOrNull("mode")) {
+                "light" -> KiroraInboxTheme.Mode.LIGHT
+                "dark" -> KiroraInboxTheme.Mode.DARK
+                else -> KiroraInboxTheme.Mode.SYSTEM
+            }
+        )
+    }
+
+    /**
+     * Runs [block] on the calling thread until it first waits, so each call reaches the SDK before
+     * the next one arrives. Dispatched to another thread, a `logout()` could overtake the
+     * `identify()` before it, or a [track] the `logout()`, and events would join the wrong user.
+     */
     private fun withKirora(promise: Promise, block: suspend (Kirora) -> Unit) {
         val kirora = kirora
         if (kirora == null) {
             promise.reject("NOT_CONFIGURED", "Kirora was not set up")
             return
         }
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 block(kirora)
             } catch (e: CancellationException) {
@@ -451,9 +667,21 @@ class KiroraSdkModule(
         }
     }
 
-    private fun ReadableMap.stringOrNull(key: String): String? = if (hasKey(key) && !isNull(key)) getString(key) else null
+    private fun ReadableMap.has(key: String): Boolean = hasKey(key) && !isNull(key)
 
-    private fun ReadableMap.flag(key: String): Boolean = hasKey(key) && !isNull(key) && getBoolean(key)
+    private fun ReadableMap.stringOrNull(key: String): String? = if (has(key)) getString(key) else null
+
+    private fun ReadableMap.flag(key: String, default: Boolean = false): Boolean =
+        if (has(key)) getBoolean(key) else default
+
+    private fun ReadableMap.intOrNull(key: String): Int? = if (has(key)) getInt(key) else null
+
+    private fun ReadableMap.mapOrNull(key: String): ReadableMap? = if (has(key)) getMap(key) else null
+
+    private fun ReadableMap.stringSet(key: String): Set<String> {
+        val array = if (has(key)) getArray(key) else null
+        return array?.let { (0 until it.size()).mapNotNull(it::getString).toSet() } ?: emptySet()
+    }
 
     private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { unwrap(get(it)) }
 
@@ -471,8 +699,12 @@ class KiroraSdkModule(
         const val CLICKED_EVENT = "KiroraNotificationClicked"
         const val RECEIVED_EVENT = "KiroraNotificationReceived"
         const val AUTHENTICATION_FAILED_EVENT = "KiroraAuthenticationFailed"
+        const val IN_APP_EVENT = "KiroraInAppEvent"
+        const val INBOX_EVENT = "KiroraInboxChange"
+        const val IN_APP_ACTION_EVENT = "KiroraInAppAction"
         const val TOKEN_TIMEOUT_MS = 30_000L
         const val ANSWER_TIMEOUT_MS = 1_500L
+        const val LOG_TAG = "KiroraSDK"
         const val SDK_NAME = "kirora-react-native"
     }
 }

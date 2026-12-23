@@ -42,6 +42,100 @@ export interface BeforeSendEvent {
   context: Record<string, unknown>;
 }
 
+/** In-app messages in this app. */
+export interface KiroraInAppOptions {
+  /** Shows no message until `resumeInApp()`, so nothing covers a splash screen. Default `false`. */
+  startPaused?: boolean;
+}
+
+/**
+ * What happened to an in-app message. `shown`: in view for a second, or used sooner. `clicked`:
+ * the user used a part of it that does something. `dismissed`: the user closed it, or it closed
+ * by itself. `failed`: it couldn't be shown, or closed because it failed.
+ */
+export type KiroraInAppEventType = 'shown' | 'clicked' | 'dismissed' | 'failed';
+
+/** What `onInAppEvent` hears. Never the message's content or the user's answers. */
+export interface KiroraInAppEvent {
+  type: KiroraInAppEventType;
+  messageId: string;
+  dispatchId: string;
+  /** The part of the message used, for `clicked`. */
+  componentId?: string;
+  /** Why, for `failed`. */
+  reason?: 'invalid' | 'htmlFailed' | 'unsupported';
+  /** Keys and words set on the message for the app's own code, when it has any. */
+  extras?: Record<string, string>;
+}
+
+/** An app action a message ran, for `handleInAppAction`. */
+export interface KiroraInAppAction {
+  /** The name agreed with whoever writes the messages, such as `openChat`. */
+  action: string;
+  /** The detail sent with it, if any. It can be the user's answer, such as the plan they chose. */
+  value?: string;
+  messageId: string;
+  dispatchId: string;
+}
+
+/** Which of an inbox message's buttons: the first is `primary`, the second `secondary`. */
+export type KiroraInboxButtonType = 'primary' | 'secondary';
+
+/**
+ * An inbox message, for an app that draws its own list. Show the whole title and body, and offer
+ * Delete only where `deletable` is true.
+ */
+export interface KiroraInboxMessage {
+  messageId: string;
+  dispatchId: string;
+  title: string;
+  body?: string;
+  /** A small square image beside the title. */
+  iconUrl?: string;
+  /** A wide picture under the words. */
+  imageUrl?: string;
+  /** Where the message goes. Open it with `openInboxMessage()`, which also reports it. */
+  actionUrl?: string;
+  /** One or two, when it has any. */
+  buttons?: Array<{ title: string; url: string }>;
+  /** An ISO 8601 date and time. */
+  sentAt: string;
+  read: boolean;
+  deletable: boolean;
+}
+
+/** The inbox, as `onInboxChange` hears it. */
+export interface KiroraInboxState {
+  /** Every unread message, including older ones not loaded yet. */
+  unreadCount: number;
+  /** Newest first. */
+  messages: KiroraInboxMessage[];
+  /** Older messages exist than these: `fetchNextInboxPage()` loads them. */
+  hasMore: boolean;
+}
+
+/**
+ * How Kirora's inbox button, panel and list look. What's set here wins over the workspace's theme;
+ * what's left out keeps it. It never changes in-app messages. An invalid value is logged and left
+ * out, and the rest still apply.
+ */
+export interface KiroraInboxTheme {
+  /**
+   * By the theme's names, such as `background`, `text`, `accent`, `buttonText` or `error`: a hex
+   * colour (`#rgb`, `#rrggbb` or `#rrggbbaa`) for both modes, or one for each.
+   */
+  colors?: Record<string, string | { light: string; dark: string }>;
+  /** A font built into the native app: its name on iOS, its resource name in `res/font` on Android. */
+  fontFamily?: string;
+  /** 12 to 20. */
+  baseFontSize?: number;
+  /** 0 to 64. */
+  borderRadius?: number;
+  shadow?: 'none' | 'small' | 'large';
+  /** `light` or `dark` for an app with its own dark mode switch. Default `system`. */
+  mode?: 'system' | 'light' | 'dark';
+}
+
 export interface KiroraOptions {
   /** The workspace's public key (`kirora_pk_…`), safe to ship. */
   clientKey: string;
@@ -83,12 +177,37 @@ export interface KiroraOptions {
    * Never called while tracking consent is refused: those events are dropped before it.
    * Until the native SDK has answered whether a remembered choice allows tracking (just after
    * start), the app's events wait for that answer before it runs.
+   * In-app messages see an event as you return it, and never one you drop. Keep `Screen Viewed`
+   * with only its `name`, or messages for a screen don't know which one is showing.
    */
   beforeSend?: (event: BeforeSendEvent) => BeforeSendEvent | null;
   /**
-   * Called with a push's link when it is tapped; return (or resolve to) `true` when the app
-   * opened it itself. Otherwise the native SDK opens it. Asked across the bridge: answer within
-   * 1.5 s, or the native SDK opens the link itself.
+   * In-app messages and the inbox: on by default, following the workspace's setting. `false` turns
+   * them off in this app.
+   */
+  inApp?: boolean | KiroraInAppOptions;
+  /**
+   * Schemes the links in in-app messages and the inbox may open besides `https`, such as `myapp`
+   * or `mailto`. `http`, `javascript`, `data`, `file`, `blob`, `content` and `intent` are refused
+   * even when listed.
+   */
+  linkSchemes?: string[];
+  /** Lets in-app messages with custom HTML show in this app, in a sandbox. Default `false`. */
+  allowCustomHtml?: boolean;
+  /**
+   * Called when a message runs one of your app's own actions, such as opening your chat. Without
+   * it such an action fails.
+   */
+  handleInAppAction?: (action: KiroraInAppAction) => void;
+  /** Restyles Kirora's inbox button, panel and list. Change it later with `setInboxTheme()`. */
+  inboxTheme?: KiroraInboxTheme;
+  /**
+   * Called with a push's link when it is tapped, and with a link in an in-app or inbox message;
+   * return (or resolve to) `true` when the app opened it itself. Otherwise the native SDK opens it.
+   * Asked across the bridge: answer within 1.5 s, or the native SDK opens the link itself.
+   *
+   * A link can carry the user's answer, such as `?plan=pro_monthly`. Look up the plan's price
+   * yourself: anyone can change a link on the device.
    */
   handleDeepLink?: (url: string) => boolean | Promise<boolean>;
 }

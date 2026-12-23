@@ -77,6 +77,52 @@ class FakeNative implements NativeKiroraModule {
   setNotificationEvents(clicked: boolean, received: boolean) {
     this.calls.push(['setNotificationEvents', clicked, received]);
   }
+  inboxMessages: unknown = [];
+  inAppError?: { code: string; message: string; userInfo?: Record<string, unknown> };
+  private async inApp(...call: [string, ...unknown[]]) {
+    this.calls.push(call);
+    if (this.inAppError) throw Object.assign(new Error(this.inAppError.message), this.inAppError);
+  }
+  pauseInApp() {
+    this.calls.push(['pauseInApp']);
+  }
+  resumeInApp() {
+    this.calls.push(['resumeInApp']);
+  }
+  showMessage(id: string) {
+    return this.inApp('showMessage', id);
+  }
+  openInbox() {
+    this.calls.push(['openInbox']);
+  }
+  closeInbox() {
+    this.calls.push(['closeInbox']);
+  }
+  setInboxTheme(theme: unknown) {
+    this.calls.push(['setInboxTheme', theme]);
+  }
+  async getInboxMessages() {
+    if (this.inAppError) throw new Error('unreadable');
+    return this.inboxMessages;
+  }
+  fetchNextInboxPage() {
+    return this.inApp('fetchNextInboxPage');
+  }
+  markInboxMessageRead(id: string, read: boolean) {
+    return this.inApp('markInboxMessageRead', id, read);
+  }
+  markAllInboxMessagesRead() {
+    return this.inApp('markAllInboxMessagesRead');
+  }
+  deleteInboxMessage(id: string) {
+    return this.inApp('deleteInboxMessage', id);
+  }
+  openInboxMessage(id: string, button: string | null) {
+    this.calls.push(['openInboxMessage', id, button]);
+  }
+  setInAppEvents(inApp: boolean, inbox: boolean) {
+    this.calls.push(['setInAppEvents', inApp, inbox]);
+  }
   addListener() {}
   removeListeners() {}
   emitter = {
@@ -129,6 +175,12 @@ test('the native SDK is configured with the options, key trimmed', async () => {
     defaultChannelName: null,
     hasForegroundHandler: false,
     hasDeepLinkHandler: false,
+    inApp: true,
+    inAppStartPaused: false,
+    linkSchemes: [],
+    allowCustomHtml: false,
+    hasInAppActionHandler: false,
+    inboxTheme: null,
     sdkVersion: SDK_VERSION
   });
 });
@@ -195,10 +247,29 @@ test('beforeSend redacts or drops app events before they reach the native SDK', 
   k.track('Secret', { x: 1 });
   k.trackScreenView('Home');
   await k.flush();
-  expect(native.calls.filter((c) => c[0] === 'track')).toEqual([
+  expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'trackScreenView')).toEqual([
     ['track', 'Signed Up', '{"plan":"pro"}'],
-    ['track', 'Screen Viewed', '{"name":"Home"}']
+    // Not as an event: in-app messages for a screen go by this call.
+    ['trackScreenView', 'Home']
   ]);
+});
+
+test('a screen view beforeSend added to crosses as an event, with what it added', async () => {
+  const k = make({ beforeSend: (e) => ({ ...e, properties: { ...e.properties, plan: 'pro' } }) });
+  k.trackScreenView('Home');
+  await k.flush();
+  expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'trackScreenView')).toEqual([
+    ['track', 'Screen Viewed', '{"name":"Home","plan":"pro"}']
+  ]);
+});
+
+test('without beforeSend, a refused event still crosses: the native SDK records nothing, and matches in-app messages', async () => {
+  const k = make();
+  await k.getState();
+  k.setTrackingConsent(false);
+  k.track('Cart Opened');
+  k.trackScreenView('Cart');
+  expect(native.calls.slice(-3)).toEqual([['setTrackingConsent', false], ['track', 'Cart Opened', '{}'], ['trackScreenView', 'Cart']]);
 });
 
 test('getPushStatus and setPushEnabled go to the native SDK', async () => {
@@ -568,6 +639,19 @@ test('a refusal on the replacing client still keeps the old client\'s waiting ev
   await tick();
   expect(seen).toEqual([]);
   expect(tracked()).toEqual([]);
+});
+
+test('a refusal made while an earlier client\'s event waits reaches the new client too, before its events', async () => {
+  const { k: first } = makeSeeing();
+  first.track('Purchase', {});
+  const second = make();
+  second.setTrackingConsent(false);
+  second.track('Too Early');
+  await second.getState();
+  second.track('After Setup');
+  // Once at the call, which the earlier client heard, and again once the new one was set up.
+  expect(native.calls.filter((c) => c[0] === 'setTrackingConsent')).toHaveLength(2);
+  expect(tracked()).toEqual(['After Setup']);
 });
 
 test('a refusal made while an event waits for setup keeps that event from beforeSend', async () => {
@@ -946,5 +1030,257 @@ describe('the bridge boundary', () => {
     await expect(k.identify(42 as unknown as string)).resolves.toBeUndefined();
     await expect(k.setPushConsent('yes' as unknown as boolean)).resolves.toBeUndefined();
     await expect(k.setPushEnabled(null as unknown as boolean)).resolves.toBeUndefined();
+  });
+});
+
+describe('in-app messages and the inbox', () => {
+  const message = { messageId: 'm1', dispatchId: 'd1', title: 'Hello', body: null, buttons: [], sentAt: 0, read: false, deletable: true };
+  const inbox = (unreadCount: number) => ({ unreadCount, messages: [message], hasMore: false });
+  const inAppEvents = () => native.calls.filter((c) => c[0] === 'setInAppEvents').map((c) => c.slice(1));
+
+  test('the options cross to the native SDK, colours for both modes', async () => {
+    const k = make({
+      inApp: { startPaused: true },
+      linkSchemes: ['myapp'],
+      allowCustomHtml: true,
+      handleInAppAction: () => undefined,
+      inboxTheme: { colors: { accent: '#f50', text: { light: '#000', dark: '#fff' } }, baseFontSize: 18, mode: 'dark' }
+    });
+    await k.getState();
+    expect(native.configured).toMatchObject({
+      inApp: true,
+      inAppStartPaused: true,
+      linkSchemes: ['myapp'],
+      allowCustomHtml: true,
+      hasInAppActionHandler: true,
+      inboxTheme: {
+        colors: { accent: { light: '#f50', dark: '#f50' }, text: { light: '#000', dark: '#fff' } },
+        fontFamily: null,
+        baseFontSize: 18,
+        borderRadius: null,
+        shadow: null,
+        mode: 'dark'
+      }
+    });
+  });
+
+  test('inApp: false turns it off', async () => {
+    await make({ inApp: false }).getState();
+    expect(native.configured?.inApp).toBe(false);
+  });
+
+  test('theme values of the wrong type are logged and left out; the rest still apply', () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make();
+    k.setInboxTheme({ colors: { text: 5 as any, accent: '#fff' }, baseFontSize: 14.5, shadow: 'huge' as any, borderRadius: 8 });
+    expect(native.calls.pop()).toEqual(['setInboxTheme', {
+      colors: { accent: { light: '#fff', dark: '#fff' } }, fontFamily: null, baseFontSize: null, borderRadius: 8, shadow: null, mode: 'system'
+    }]);
+    expect(log).toHaveBeenCalledTimes(3);
+    k.setInboxTheme();
+    expect(native.calls.pop()).toEqual(['setInboxTheme', null]);
+  });
+
+  test('its calls reach the native SDK', async () => {
+    const k = make();
+    k.pauseInApp();
+    k.resumeInApp();
+    k.openInbox();
+    k.closeInbox();
+    k.openInboxMessage('m1');
+    k.openInboxMessage('m1', 'secondary');
+    await k.showMessage('c1');
+    await k.fetchNextInboxPage();
+    await k.markInboxMessageRead('m1', false);
+    await k.markAllInboxMessagesRead();
+    await k.deleteInboxMessage('m1');
+    expect(native.calls).toEqual([
+      ['pauseInApp'], ['resumeInApp'], ['openInbox'], ['closeInbox'],
+      ['openInboxMessage', 'm1', null], ['openInboxMessage', 'm1', 'secondary'],
+      ['showMessage', 'c1'], ['fetchNextInboxPage'], ['markInboxMessageRead', 'm1', false],
+      ['markAllInboxMessagesRead'], ['deleteInboxMessage', 'm1']
+    ]);
+  });
+
+  test("a refusal rejects with Kirora's error; reading the inbox never rejects", async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make();
+    native.inAppError = { code: 'KIRORA_API_ERROR', message: 'No such campaign', userInfo: { status: 404 } };
+    await expect(k.showMessage('c1')).rejects.toMatchObject({ name: 'KiroraApiError', status: 404 });
+    await expect(k.deleteInboxMessage('m1')).rejects.toBeInstanceOf(KiroraApiError);
+    await expect(k.getInboxMessages()).resolves.toEqual([]);
+  });
+
+  test('arguments of the wrong type never cross the bridge', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make();
+    await expect(k.showMessage('')).rejects.toBeInstanceOf(KiroraError);
+    await expect(k.markInboxMessageRead('m1', undefined as any)).rejects.toBeInstanceOf(KiroraError);
+    await expect(k.deleteInboxMessage(5 as any)).rejects.toBeInstanceOf(KiroraError);
+    k.openInboxMessage('m1', 'third' as any);
+    expect(native.calls).toEqual([]);
+  });
+
+  test('messages have an ISO date, and leave out what they have no value for', async () => {
+    const k = make();
+    native.inboxMessages = [message, { ...message, messageId: 'm2', body: 'Text', buttons: [{ title: 'Go', url: 'https://a.b' }], read: true }];
+    await expect(k.getInboxMessages()).resolves.toEqual([
+      { messageId: 'm1', dispatchId: 'd1', title: 'Hello', sentAt: '1970-01-01T00:00:00.000Z', read: false, deletable: true },
+      { messageId: 'm2', dispatchId: 'd1', title: 'Hello', body: 'Text', buttons: [{ title: 'Go', url: 'https://a.b' }], sentAt: '1970-01-01T00:00:00.000Z', read: true, deletable: true }
+    ]);
+  });
+
+  test('native events run only while something listens', () => {
+    const k = make();
+    const offEvents = k.onInAppEvent(() => undefined);
+    const offFirst = k.onInboxChange(() => undefined);
+    const offSecond = k.onInboxChange(() => undefined);
+    offFirst();
+    offFirst();
+    offEvents();
+    offSecond();
+    expect(inAppEvents()).toEqual([[true, false], [true, true], [false, true], [false, false]]);
+  });
+
+  test('an in-app event reaches every listener, though one throws', () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make();
+    const heard = jest.fn();
+    k.onInAppEvent(() => {
+      throw new Error('app');
+    });
+    k.onInAppEvent(heard);
+    native.listeners.get('KiroraInAppEvent')!({ type: 'clicked', messageId: 'm', dispatchId: 'd', componentId: 'b1', reason: null, extras: {} });
+    expect(heard.mock.calls).toEqual([[{ type: 'clicked', messageId: 'm', dispatchId: 'd', componentId: 'b1' }]]);
+  });
+
+  test('an unreadable event or inbox message is dropped and logged, without its text', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make();
+    const events = jest.fn();
+    const changes = jest.fn();
+    k.onInAppEvent(events);
+    k.onInboxChange(changes);
+    native.listeners.get('KiroraInAppEvent')!(null);
+    native.listeners.get('KiroraInboxChange')!(null);
+    expect(events).not.toHaveBeenCalled();
+    expect(changes).not.toHaveBeenCalled();
+    native.listeners.get('KiroraInboxChange')!({ unreadCount: 1, messages: [{ ...message, title: 'Secret', sentAt: NaN }, null, message], hasMore: false });
+    expect(changes.mock.calls[0][0].messages.map((m: { messageId: string }) => m.messageId)).toEqual(['m1']);
+    expect(errors.mock.calls.map((c) => c[0])).toEqual([
+      '[Kirora] An in-app event was dropped: the native SDK must send an object',
+      '[Kirora] An inbox change was dropped: the native SDK must send an object',
+      '[Kirora] An inbox message was left out: its date is not valid',
+      '[Kirora] An inbox message was left out: it must be an object'
+    ]);
+    expect(JSON.stringify(errors.mock.calls)).not.toContain('Secret');
+  });
+
+  test('a callback that is not a function is logged and ignored', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make({ handleDeepLink: 'open' as never, fetchUserToken: {} as never });
+    await k.getState();
+    expect(native.configured).toMatchObject({ hasDeepLinkHandler: false, hasTokenProvider: false });
+    expect(errors.mock.calls.map((c) => c[0])).toEqual([
+      '[Kirora] fetchUserToken is ignored: it must be a function',
+      '[Kirora] handleDeepLink is ignored: it must be a function'
+    ]);
+  });
+
+  test('half an emoji is replaced, whole ones kept: iOS reads no JSON that holds half', async () => {
+    const k = make();
+    await k.getState();
+    k.track('Cut', { text: 'ok 😀 \ud83d', '\ude00': 1 });
+    const sent = native.calls.find((c) => c[0] === 'track' && c[1] === 'Cut')!;
+    expect(JSON.parse(sent[2] as string)).toEqual({ text: 'ok 😀 \ufffd', '\ufffd': 1 });
+  });
+
+  test('a second inbox listener hears the inbox at once; a first one never hears an old inbox', () => {
+    const k = make();
+    const first = jest.fn();
+    const second = jest.fn();
+    const offFirst = k.onInboxChange(first);
+    native.listeners.get('KiroraInboxChange')!(inbox(1));
+    const offSecond = k.onInboxChange(second);
+    expect(second.mock.calls[0][0].unreadCount).toBe(1);
+    offFirst();
+    offSecond();
+    // Already on its way when the last listener left.
+    native.listeners.get('KiroraInboxChange')!(inbox(2));
+    const later = jest.fn();
+    k.onInboxChange(later);
+    k.onInboxChange(later);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  test('a listener can subscribe again from its own callback, and changes only its own list', () => {
+    const k = make();
+    const lengths: number[] = [];
+    let off = () => undefined as void;
+    const listen = (state: { messages: unknown[] }) => {
+      lengths.push(state.messages.length);
+      state.messages.length = 0;
+      if (lengths.length > 3) return;
+      off();
+      off = k.onInboxChange(listen);
+    };
+    k.onInboxChange(() => undefined);
+    off = k.onInboxChange(listen);
+    native.listeners.get('KiroraInboxChange')!(inbox(1));
+    // Once for the change, then once for each time it subscribed: each hears the inbox at once.
+    expect(lengths).toEqual([1, 1, 1, 1]);
+  });
+
+  test('the same listener added twice is called twice, and removed one at a time', () => {
+    const k = make();
+    const heard = jest.fn();
+    const event = { type: 'clicked', messageId: 'm', dispatchId: 'd', extras: {} };
+    const offFirst = k.onInAppEvent(heard);
+    const offSecond = k.onInAppEvent(heard);
+    const offClick = k.onNotificationClicked(heard);
+    k.onNotificationClicked(heard);
+    native.listeners.get('KiroraInAppEvent')!(event);
+    expect(heard).toHaveBeenCalledTimes(2);
+    offFirst();
+    offFirst();
+    offClick();
+    offClick();
+    native.listeners.get('KiroraInAppEvent')!(event);
+    native.listeners.get('KiroraNotificationClicked')!({});
+    expect(heard).toHaveBeenCalledTimes(4);
+    offSecond();
+    expect(inAppEvents()).toEqual([[true, false], [false, false]]);
+  });
+
+  test('an app action goes to handleInAppAction', () => {
+    const handled = jest.fn();
+    make({ handleInAppAction: handled });
+    native.listeners.get('KiroraInAppAction')!({ action: 'openChat', value: null, messageId: 'm', dispatchId: 'd' });
+    expect(handled.mock.calls).toEqual([[{ action: 'openChat', messageId: 'm', dispatchId: 'd' }]]);
+  });
+
+  test("a link's or an action's answer reaches the app just as the native SDK sent it", async () => {
+    const url = 'myapp://checkout?ref=a%2Bb&plan=pro%20monthly%26more&city=%C3%89vry#top';
+    const link = jest.fn(() => true);
+    const action = jest.fn();
+    make({ handleDeepLink: link, handleInAppAction: action });
+    native.listeners.get('KiroraDeepLink')!({ requestId: 'a', url });
+    native.listeners.get('KiroraInAppAction')!({ action: 'choosePlan', value: 'pro monthly%20& more', messageId: 'm', dispatchId: 'd' });
+    await tick();
+    expect(link).toHaveBeenCalledWith(url);
+    expect(action).toHaveBeenCalledWith({ action: 'choosePlan', value: 'pro monthly%20& more', messageId: 'm', dispatchId: 'd' });
+  });
+
+  test('a destroyed client asks nothing more', () => {
+    const k = make();
+    const off = k.onInboxChange(() => undefined);
+    k.destroy();
+    native.calls = [];
+    off();
+    k.onInAppEvent(() => undefined);
+    k.pauseInApp();
+    k.setInboxTheme({ mode: 'dark' });
+    expect(native.calls).toEqual([]);
   });
 });

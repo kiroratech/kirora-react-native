@@ -1,6 +1,6 @@
 # Kirora React Native example
 
-A single-screen Android app that exercises the SDK: sign in, track events and screens, consent, and push.
+A single-screen Android app that exercises the SDK: sign in, track events and screens, in-app messages, the inbox, consent, and push.
 All the SDK code is in [`App.tsx`](App.tsx).
 
 ## Run
@@ -47,6 +47,18 @@ All the SDK code is in [`App.tsx`](App.tsx).
 
 **Windows:** the Android C++ build fails with "No such file or directory" when the project path is long (Android's
 CMake and ninja ignore the OS long-path setting). Build from a short path, for example a copy at `C:\kre`.
+
+## In-app messages
+
+Sign in, then send the test user a message from Kirora while the app is open. Banners, modals and full-screen
+messages show on their own. For the others, use these IDs:
+
+| Message | ID | Where it shows |
+| --- | --- | --- |
+| Inline | `home_top` | Below the title |
+| Tooltip | `track_event` | On the "Track event" button |
+
+The bell at the top opens the inbox.
 
 ## Push
 

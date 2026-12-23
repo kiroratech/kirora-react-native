@@ -1,4 +1,13 @@
-import type { NotificationData, PushPermission, PushStatus } from './types';
+import type {
+  KiroraInAppEvent,
+  KiroraInboxButtonType,
+  KiroraInboxMessage,
+  KiroraInboxState,
+  KiroraInboxTheme,
+  NotificationData,
+  PushPermission,
+  PushStatus
+} from './types';
 
 /** A snapshot of the SDK's state (the native SDK is behind an async bridge, so state is read, not observed). */
 export interface KiroraState {
@@ -45,4 +54,18 @@ export interface KiroraBackend {
   onNotificationClicked(listener: (data: NotificationData) => void): () => void;
   /** A Kirora push arriving (Android). */
   onNotificationReceived(listener: (data: NotificationData) => void): () => void;
+  pauseInApp(): void;
+  resumeInApp(): void;
+  openInbox(): void;
+  closeInbox(): void;
+  setInboxTheme(theme?: KiroraInboxTheme | null): void;
+  openInboxMessage(messageId: string, button?: KiroraInboxButtonType): void;
+  showMessage(campaignId: string): Promise<void>;
+  getInboxMessages(): Promise<KiroraInboxMessage[]>;
+  fetchNextInboxPage(): Promise<void>;
+  markInboxMessageRead(messageId: string, read: boolean): Promise<void>;
+  markAllInboxMessagesRead(): Promise<void>;
+  deleteInboxMessage(messageId: string): Promise<void>;
+  onInAppEvent(listener: (event: KiroraInAppEvent) => void): () => void;
+  onInboxChange(listener: (inbox: KiroraInboxState) => void): () => void;
 }

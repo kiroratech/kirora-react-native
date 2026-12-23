@@ -3,19 +3,20 @@
 [![CI](https://github.com/kiroratech/kirora-react-native/actions/workflows/ci.yml/badge.svg)](https://github.com/kiroratech/kirora-react-native/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Send what signed-in users do in your React Native app to Kirora, and register their devices
-for Kirora push. One TypeScript API over Kirora's native Android and iOS SDKs, which store
-events and handle sessions, consent, retries and notifications.
+Send what signed-in users do in your React Native app to Kirora, register their devices for
+Kirora push, and show in-app messages and an inbox. One TypeScript API over Kirora's native
+Android and iOS SDKs, which store events and handle sessions, consent, retries, notifications
+and in-app messages.
 
-**0.1.0**, the first release. A successful JavaScript call does not prove delivery: test the
-native artifacts your app resolves.
+A successful JavaScript call does not prove delivery: test the native artifacts your app
+resolves.
 
 ## Requirements
 
 | Component | Declared | Tested |
 | --- | --- | --- |
 | React Native | Peer dependency `>=0.71.0`. Uses legacy native-module APIs through the interop layer. | 0.88.1 only |
-| Android | API 24+, `compileSdkVersion` 35 or later | JDK 17, Kotlin 2.2.0, Gradle 9.4.1, `compileSdkVersion` 37 |
+| Android | API 24+, `compileSdkVersion` 35 or later, Android Gradle Plugin 8.6 or later, Kotlin 2.1 or later | JDK 17, Kotlin 2.2.0, Gradle 9.4.1, `compileSdkVersion` 37 |
 | iOS | iOS 13+, Swift 5.9 | |
 | Expo | A development build. Expo Go can't load native modules. | SDK 58 |
 | Web | Not supported: `isAvailable` is false and every call does nothing. Use `@kirora/web`. | |
@@ -37,9 +38,10 @@ Without the native module, `kirora.isAvailable` is false and every method does n
 (push methods return `unsupported`).
 
 **Native SDKs.** Android links `io.kirora:android-sdk` and `io.kirora:android-sdk-push` (which
-adds Firebase Messaging) 0.1.0 from Maven Central; `ext.kiroraAndroidSdkVersion` in the root
-project overrides the version. iOS needs nothing from CocoaPods trunk: this package bundles the
-Kirora iOS SDK 0.1.0 (`ios/vendor/kirora-ios`, version in its `VERSION` file) and builds it
+adds Firebase Messaging) 0.2.0 from Maven Central; `ext.kiroraAndroidSdkVersion` in the root
+project overrides the version. The Android SDK draws in-app messages with Jetpack Compose, which it adds
+to your app. iOS needs nothing from CocoaPods trunk: this package bundles the
+Kirora iOS SDK (`ios/vendor/kirora-ios`, version in its `VERSION` file) and builds it
 into its own pod. Don't also add Kirora iOS to the app: two copies would each register for
 push. An iOS SDK update comes with a new release of this package.
 
@@ -216,8 +218,9 @@ user and unsent events. Neither is guaranteed.
 | `setPushEnabled(enabled)` | This device's push on/off, kept across sign-out. Never prompts. |
 
 After `setTrackingConsent(false)`, native code stops tracking and forgets the waiting events.
-JavaScript also drops later `track` and `trackScreenView` calls, even if the native call
-failed. Data Kirora already accepted is not removed.
+Later `track` and `trackScreenView` calls record nothing, but still tell in-app messages which
+event or screen it was, on the device. With `beforeSend`, or if the native call failed, JavaScript
+drops them instead. Data Kirora already accepted is not removed.
 
 Save marketing consent after `identify()`, and handle failure:
 
@@ -277,6 +280,9 @@ events wait until native tracking consent is known). Return the event, or `null`
 promise or an error also drops it. `context` is empty: native code adds it later, and automatic
 events skip the hook. Keep it free of side effects.
 
+In-app messages see an event as you return it, and never one you drop. Return `Screen Viewed` with
+only its `name`: with other properties, messages for a screen don't know which one is showing.
+
 ## Notifications and links
 
 ```ts
@@ -307,13 +313,117 @@ handleDeepLink: (url) => {
 },
 ```
 
-Return (or resolve to) `true` only when the app handled the URL; otherwise native code opens
-it. After 1.5 seconds native code opens it anyway. On a cold start it waits up to ten seconds
-for the client. Don't also open the URL in `onNotificationClicked`.
+It gets the links in in-app and inbox messages too. Return (or resolve to) `true` only when the
+app handled the URL; otherwise native code opens it. After 1.5 seconds native code opens it
+anyway. On a cold start it waits up to ten seconds for the client. Don't also open the URL in
+`onNotificationClicked`.
 
 On iOS, claim your universal links in `handleDeepLink`, or list their hosts in Info.plist
 `KiroraUniversalLinkHosts` (the Expo plugin fills it from `ios.associatedDomains`). Otherwise
 an `https` link opens in Safari or the app that owns it.
+
+## In-app messages and the inbox
+
+In-app messages are on when your workspace has them on. The native SDKs show them to the
+signed-in user while the app is open: banners, modals and full-screen messages need no code.
+`inApp: false` turns in-app messages and the inbox off in this app.
+
+### Inline messages and tooltips
+
+Put a `KiroraPlacement` where an inline message can go, and wrap whatever a tooltip can point at
+in a `KiroraElement`. The IDs are the ones used in Kirora: 1 to 64 letters, digits, hyphens and
+underscores.
+
+```tsx
+import { KiroraElement, KiroraPlacement } from '@kirora/react-native';
+
+<ScrollView>
+  <KiroraPlacement placementId="home_top" style={{ marginVertical: 12 }} />
+  <KiroraElement elementId="checkout_button">
+    <Button title="Check out" onPress={checkOut} />
+  </KiroraElement>
+</ScrollView>
+```
+
+A placement is as wide as its parent and as tall as its message. With no message it takes no room.
+`KiroraElement` is a `View`, so it takes a `style` and always shows its children. A tooltip waits
+until its element is on screen, and a tour scrolls to an element further down a `ScrollView`.
+
+### The inbox
+
+```tsx
+import { KiroraInbox, KiroraInboxButton } from '@kirora/react-native';
+
+<KiroraInboxButton />   // an icon with the unread count, which opens Kirora's inbox panel
+<KiroraInbox />         // the inbox itself, in a screen or tab of your own
+```
+
+Keep the button at least 48 by 48, its size by default. `KiroraInbox` fills its parent and scrolls
+by itself, so don't put it in a `ScrollView`. For your own button, call `openInbox()` and
+`closeInbox()`.
+
+`inboxTheme` restyles the button, the panel and the list over your workspace's theme. If your app
+has its own dark mode switch, call `setInboxTheme()` when it changes:
+
+```ts
+kirora.setInboxTheme({ mode: 'dark', colors: { accent: { light: '#2950d9', dark: '#7c9bff' } } });
+```
+
+To draw your own list, listen to the inbox. Show each whole title and body, and offer Delete only
+where `deletable` is true.
+
+```ts
+const offInbox = kirora.onInboxChange(({ unreadCount, messages, hasMore }) => { /* draw them */ });
+
+await kirora.fetchNextInboxPage();               // older messages, when hasMore is true
+await kirora.markInboxMessageRead(messageId, true);
+await kirora.markAllInboxMessagesRead();
+await kirora.deleteInboxMessage(messageId);
+kirora.openInboxMessage(messageId);              // opens its link and reports the click
+kirora.openInboxMessage(messageId, 'primary');   // or one of its buttons
+```
+
+`onInboxChange` calls your listener with the inbox as it is now, then on every change.
+`getInboxMessages()` reads the loaded messages once.
+
+### Links and app actions
+
+Links in messages and the inbox open only for `https` and the schemes in `linkSchemes`. They go to
+[`handleDeepLink`](#route-push-links-once) first, as a push's link does. When a message runs one of
+your app's own actions, `handleInAppAction` is called:
+
+```ts
+linkSchemes: ['myapp'],
+handleInAppAction: ({ action, value }) => {
+  if (action === 'openChat') openChat(value);
+},
+```
+
+A link or an action's `value` can carry the user's answer, such as the plan they chose:
+`myapp://checkout?plan=pro_monthly`. Your handlers get it exactly as the native SDK made it. Look up
+the plan's price in your own app or on your server. Never take a price from the link or the value,
+because anyone can change them on the device.
+
+### Timing and events
+
+```ts
+kirora.pauseInApp();   // nothing new shows, for a checkout or a splash screen
+kirora.resumeInApp();  // what is ready shows
+await kirora.showMessage(campaignId); // a campaign set to show on demand
+
+const offEvents = kirora.onInAppEvent(({ type, messageId }) => {
+  // 'shown' | 'clicked' | 'dismissed' | 'failed'
+});
+```
+
+`inApp: { startPaused: true }` starts paused. Messages with custom HTML show only with
+`allowCustomHtml: true`.
+
+### Limits
+
+- **React Native's `<Modal>` on Android:** a tooltip can't point at an element inside one, and
+  banners and tooltips show behind it. `KiroraPlacement` works inside a `<Modal>`.
+- **`beforeSend`** doesn't see an event that a message itself tracks: native code sends it.
 
 ## State and errors
 
@@ -331,8 +441,8 @@ user. `false` also means no choice is recorded here, and changes made elsewhere 
 fetched. Read the authoritative consent from your backend.
 
 `KiroraError` is the base error. `UserTokenError` covers getting a token. `KiroraApiError`
-adds `status`, `code`, `retryAfterMs` and `retryable`. `identify()` and `setPushConsent()`
-reject on failure. `logout()`, `flush()` and `setPushEnabled()` never reject; they log.
+adds `status`, `code`, `retryAfterMs` and `retryable`. `identify()`, `setPushConsent()`,
+`showMessage()` and the methods that load or change the inbox reject on failure. `logout()`, `flush()` and `setPushEnabled()` never reject; they log.
 
 ## Storage and privacy
 
@@ -358,6 +468,7 @@ is deleted with the app.
 | Events don't appear | The user is identified and tracking consent is granted; `getState()` shows `queuedEventCount`. |
 | `getPushStatus()` is `denied` | System settings block notifications (or, on Android, Kirora's channel): send the user to `Linking.openSettings()`. |
 | iOS pushes lack images, buttons or delivery reports | The Notification Service Extension is set up, and pushes carry `mutable-content: 1`. |
+| An inline message or a tooltip doesn't show | The ID in your code is the one in Kirora, the user is identified, and messages aren't paused. |
 | An iOS push's `https` link opens Safari | Handle it in `handleDeepLink` or list its host in `KiroraUniversalLinkHosts`. |
 
 ## Differences from Kirora's other SDKs
@@ -366,6 +477,7 @@ is deleted with the app.
 | --- | --- | --- |
 | `onNotificationClicked(listener)` returns a remove function | `addNotificationClickListener` / `removeNotificationClickListener` | The shared interface's wrapper form |
 | `onNotificationReceived` | Android SDK's foreground listener | Android only; iOS has no such event |
+| `onInAppEvent(listener)`, `onInboxChange(listener)` | `addInAppListener`, `addInboxListener` | The shared interface's wrapper form |
 | `isAvailable` | Not on native or web SDKs | False without the native module |
 | `beforeSend` sees `track` and `trackScreenView` only, with empty `context` | Also `Session Started` and lifecycle events, with context | It runs in JavaScript before native code |
 | `getState()` returns a promise | Synchronous on iOS, `suspend` on Android | Read across the bridge |
@@ -375,7 +487,8 @@ is deleted with the app.
 
 - **Testing your app:** mock the SDK in Jest with
   `jest.mock('@kirora/react-native', () => require('@kirora/react-native/jest'));`. The mock
-  records calls with `jest.fn()` and does nothing else.
+  records calls with `jest.fn()` and does nothing else. Its components draw nothing, except
+  `KiroraElement`, which draws its children.
 - **Examples:** [`example/`](example) (bare React Native, Android) and the
   [Expo example](https://github.com/kiroratech/kirora-expo-plugin/tree/main/example).
 - **Changes:** [CHANGELOG](CHANGELOG.md). **Contributing:** [CONTRIBUTING](CONTRIBUTING.md).
