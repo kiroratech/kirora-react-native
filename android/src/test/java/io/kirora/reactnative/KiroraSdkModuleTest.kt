@@ -3,7 +3,10 @@ package io.kirora.reactnative
 // The Android module has no standalone Gradle build (react-android comes from a host app). Run
 // these from one: cd e2e-app/android && ./gradlew :kirora_react-native:testDebugUnitTest
 
+import android.app.Activity
+import android.os.Looper
 import android.view.View
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.facebook.react.bridge.BridgeReactContext
 import com.facebook.react.bridge.JavaOnlyArray
@@ -14,6 +17,7 @@ import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.uimanager.PointerEvents
 import com.facebook.react.uimanager.ReactPointerEventsView
+import com.kirora.androidsdk.KiroraInternalApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -30,7 +34,9 @@ import org.mockito.Mockito.anyString
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.timeout
 import org.mockito.Mockito.verify
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
 import java.util.concurrent.CountDownLatch
@@ -39,6 +45,7 @@ import java.util.concurrent.TimeUnit
 /** The bridge module's own behaviour: what JavaScript hears when Kirora is, or is not, set up. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
+@OptIn(KiroraInternalApi::class)
 class KiroraSdkModuleTest {
     private lateinit var module: KiroraSdkModule
 
@@ -248,6 +255,31 @@ class KiroraSdkModuleTest {
     fun touchesPassThroughAnElementsMarker() {
         val marker: View = KiroraElementMarkerView(ApplicationProvider.getApplicationContext())
         assertEquals(PointerEvents.NONE, (marker as ReactPointerEventsView).pointerEvents)
+    }
+
+    /** The SDK tells each height once: one React Native can't take yet must not be lost. */
+    @Test
+    fun aPlacementsHeightIsSentAgainOnceReactNativeCanTakeIt() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        var ready = false
+        val sent = mutableListOf<Float>()
+        val placement = KiroraPlacementHost(activity) { _, height -> ready.also { if (it) sent += height } }
+        val report = placement.content.onHeightChange!!
+        report(80)
+        report(120)
+        val root = FrameLayout(activity)
+        activity.setContentView(root)
+        // The view alone: the SDK's own, drawn with Compose, isn't under test.
+        placement.removeAllViews()
+        root.addView(placement)
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertEquals(emptyList<Float>(), sent)
+        ready = true
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertEquals(listOf(120 / activity.resources.displayMetrics.density), sent)
+        report(0)
+        assertEquals(0f, sent.last())
+        assertEquals(2, sent.size)
     }
 
     @Test

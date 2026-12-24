@@ -72,18 +72,56 @@ internal open class SdkViewHost<V : View>(context: Context, val content: V, priv
     }
 }
 
-/** An inline message's place, which tells JavaScript how tall its message is. */
+/**
+ * An inline message's place, which tells JavaScript how tall its message is. The SDK tells each
+ * height once, so one that can't be sent yet is kept, and sent once React Native can take it.
+ */
 @OptIn(KiroraInternalApi::class)
-internal class KiroraPlacementHost(context: Context) : SdkViewHost<KiroraPlacementView>(context, KiroraPlacementView(context)) {
+internal class KiroraPlacementHost(
+    context: Context,
+    /** Sends a height; false when React Native can't take events for this view yet. */
+    private val send: (KiroraPlacementHost, Float) -> Boolean = ::dispatchHeight
+) : SdkViewHost<KiroraPlacementView>(context, KiroraPlacementView(context)) {
+    private var unsentHeight: Float? = null
+    private val sendRunnable = Runnable { sendHeight() }
+
     init {
-        content.onHeightChange = { height -> sendHeight(height / resources.displayMetrics.density) }
+        content.onHeightChange = { height ->
+            unsentHeight = height / resources.displayMetrics.density
+            sendHeight()
+        }
     }
 
-    private fun sendHeight(height: Float) {
-        val context = context as? ThemedReactContext ?: return
-        UIManagerHelper.getEventDispatcherForReactTag(context, id)
-            ?.dispatchEvent(PlacementHeightEvent(UIManagerHelper.getSurfaceId(this), id, height))
+    private fun sendHeight() {
+        removeCallbacks(sendRunnable)
+        val height = unsentHeight ?: return
+        if (send(this, height)) unsentHeight = null
+        // Nothing says when it can. Off screen it waits for onAttachedToWindow instead.
+        else if (isAttachedToWindow) postDelayed(sendRunnable, RETRY_MS)
     }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        sendHeight()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(sendRunnable)
+        super.onDetachedFromWindow()
+    }
+
+    private companion object {
+        const val RETRY_MS = 100L
+    }
+}
+
+private fun dispatchHeight(view: KiroraPlacementHost, height: Float): Boolean {
+    // Never made by React Native: nobody to tell, now or later.
+    val context = view.context as? ThemedReactContext ?: return true
+    if (view.id == View.NO_ID) return false
+    val dispatcher = UIManagerHelper.getEventDispatcherForReactTag(context, view.id) ?: return false
+    dispatcher.dispatchEvent(PlacementHeightEvent(UIManagerHelper.getSurfaceId(view), view.id, height))
+    return true
 }
 
 /** The height a placement's message needs, in React Native's units. */

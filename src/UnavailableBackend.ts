@@ -1,4 +1,5 @@
-import { EMPTY_STATE, type KiroraBackend, type KiroraState } from './backend';
+import { EMPTY_STATE, type KiroraBackend, type KiroraInAppBackend, type KiroraState } from './backend';
+import { logError } from './log';
 import type { KiroraInboxMessage, PushPermission, PushStatus } from './types';
 
 /**
@@ -9,22 +10,48 @@ export type Unavailable = 'unlinked' | 'web' | 'unsupported-platform';
 
 const MESSAGES: Record<Unavailable, string> = {
   unlinked:
-    "[Kirora] The native module isn't linked, so Kirora does nothing. It needs native code: use a " +
+    "The native module isn't linked, so Kirora does nothing. It needs native code: use a " +
     'development build (`npx expo run:ios`, `run:android`) rather than Expo Go, then rebuild the app ' +
     'after installing. In tests, mock it with `jest.mock(\'@kirora/react-native\', () => require(\'@kirora/react-native/jest\'))`.',
   web:
-    '[Kirora] @kirora/react-native runs on Android and iOS only, so Kirora does nothing here. On the ' +
+    '@kirora/react-native runs on Android and iOS only, so Kirora does nothing here. On the ' +
     'web (react-native-web, Expo web), use Kirora\'s web SDK, @kirora/web.',
-  'unsupported-platform': '[Kirora] @kirora/react-native runs on Android and iOS only, so Kirora does nothing on this platform.'
+  'unsupported-platform': '@kirora/react-native runs on Android and iOS only, so Kirora does nothing on this platform.'
 };
+
+/** In-app messages and the inbox where there is no native SDK: every call is a safe no-op. */
+class UnavailableInApp implements KiroraInAppBackend {
+  pauseInApp(): void {}
+  resumeInApp(): void {}
+  openInbox(): void {}
+  closeInbox(): void {}
+  setInboxTheme(): void {}
+  openInboxMessage(): void {}
+  async showMessage(): Promise<void> {}
+  async getInboxMessages(): Promise<KiroraInboxMessage[]> {
+    return [];
+  }
+  async fetchNextInboxPage(): Promise<void> {}
+  async markInboxMessageRead(): Promise<void> {}
+  async markAllInboxMessagesRead(): Promise<void> {}
+  async deleteInboxMessage(): Promise<void> {}
+  onInAppEvent(): () => void {
+    return () => undefined;
+  }
+  onInboxChange(): () => void {
+    return () => undefined;
+  }
+}
 
 /**
  * Where there is no native SDK: every call is a safe no-op, so the app keeps working, and one
  * error says why nothing is sent.
  */
 export class UnavailableBackend implements KiroraBackend {
-  constructor(logErrors: boolean, why: Unavailable) {
-    if (logErrors) console.error(MESSAGES[why]);
+  readonly inApp = new UnavailableInApp();
+
+  constructor(why: Unavailable) {
+    logError(MESSAGES[why]);
   }
 
   async identify(): Promise<void> {}
@@ -51,26 +78,6 @@ export class UnavailableBackend implements KiroraBackend {
     return () => undefined;
   }
   onNotificationReceived(): () => void {
-    return () => undefined;
-  }
-  pauseInApp(): void {}
-  resumeInApp(): void {}
-  openInbox(): void {}
-  closeInbox(): void {}
-  setInboxTheme(): void {}
-  openInboxMessage(): void {}
-  async showMessage(): Promise<void> {}
-  async getInboxMessages(): Promise<KiroraInboxMessage[]> {
-    return [];
-  }
-  async fetchNextInboxPage(): Promise<void> {}
-  async markInboxMessageRead(): Promise<void> {}
-  async markAllInboxMessagesRead(): Promise<void> {}
-  async deleteInboxMessage(): Promise<void> {}
-  onInAppEvent(): () => void {
-    return () => undefined;
-  }
-  onInboxChange(): () => void {
     return () => undefined;
   }
 }

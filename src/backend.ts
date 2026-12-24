@@ -35,6 +35,7 @@ export const EMPTY_STATE: Readonly<KiroraState> = Object.freeze({
 
 /** What the `Kirora` class needs from whatever does the work: the native SDK, or nothing where it isn't linked. */
 export interface KiroraBackend {
+  readonly inApp: KiroraInAppBackend;
   identify(token?: string): Promise<void>;
   logout(): Promise<void>;
   track(name: string, properties?: Record<string, unknown>): void;
@@ -54,6 +55,10 @@ export interface KiroraBackend {
   onNotificationClicked(listener: (data: NotificationData) => void): () => void;
   /** A Kirora push arriving (Android). */
   onNotificationReceived(listener: (data: NotificationData) => void): () => void;
+}
+
+/** The part of `KiroraBackend` for in-app messages and the inbox. */
+export interface KiroraInAppBackend {
   pauseInApp(): void;
   resumeInApp(): void;
   openInbox(): void;

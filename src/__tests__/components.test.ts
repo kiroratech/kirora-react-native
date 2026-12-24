@@ -15,6 +15,7 @@ jest.mock('react-native', () => rn);
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 let kirora: typeof import('../components');
+let Kirora: typeof import('../Kirora').Kirora;
 beforeEach(() => {
   rn.Platform.OS = 'ios';
   rn.NativeModules = { KiroraSdk: {} };
@@ -24,6 +25,7 @@ beforeEach(() => {
     // The components keep their native views: a fresh copy for each test, with the test's own React.
     jest.doMock('react', () => React);
     kirora = require('../components');
+    Kirora = require('../Kirora').Kirora;
   });
 });
 afterEach(() => jest.restoreAllMocks());
@@ -70,6 +72,21 @@ test('an ID Kirora refuses never reaches the native SDK, and is logged once', ()
   expect(log.mock.calls.filter(([message]) => String(message).startsWith('[Kirora]'))).toHaveLength(1);
   act(() => out.update(createElement(kirora.KiroraPlacement, { placementId: 'home_top' })));
   expect(out.root.findAllByType('KiroraPlacement' as any)).toHaveLength(1);
+});
+
+test("with logLevel 'none' the components log nothing", () => {
+  const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  const refuse = () => {
+    render(createElement(kirora.KiroraPlacement, { placementId: 'home top' }));
+    render(createElement(kirora.KiroraInbox, {}));
+    return log.mock.calls.filter(([message]) => String(message).startsWith('[Kirora]')).length;
+  };
+  rn.UIManager.hasViewManagerConfig = () => false;
+  new Kirora({ clientKey: 'kirora_pk_p', logLevel: 'none' }, { native: null });
+  expect(refuse()).toBe(0);
+  new Kirora({ clientKey: 'kirora_pk_p', logLevel: 'error' }, { native: null });
+  log.mockClear();
+  expect(refuse()).toBe(1);
 });
 
 test('an element draws its children, with a marker over them that touches pass through', () => {

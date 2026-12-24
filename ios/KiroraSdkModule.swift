@@ -31,17 +31,19 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     /// The SDK stops waiting after this too; answers after it are dropped.
     static let callbackTimeout: TimeInterval = 1.5
 
+    // What isn't private here is for KiroraSdkModule+InApp.swift.
+
     private let lock = NSLock()
-    private var kirora: Kirora?
+    private(set) var kirora: Kirora?
     private var listening = false
     private var clicksOn = false
     /// At the app's `logLevel`, for this module's own logs.
     private var log = Log(level: .error)
     /// The current client's listeners, while JavaScript listens.
-    private var inAppListener: KiroraListenerRegistration?
-    private var inboxListener: KiroraListenerRegistration?
+    var inAppListener: KiroraListenerRegistration?
+    var inboxListener: KiroraListenerRegistration?
     /// Set once the bridge tears the module down: a setup still finishing then installs nothing.
-    private var invalidated = false
+    private(set) var invalidated = false
     /// Asks waiting for JavaScript's answer: whether a link was opened, or a push is shown.
     private var pending: [String: (answer: CheckedContinuation<Bool, Never>, fallback: Bool)] = [:]
 
@@ -336,167 +338,12 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         KiroraWrapper.setTapListener(listener)
     }
 
-    // MARK: - In-app messages and the inbox
-
-    @objc func pauseInApp() { current()?.pauseInApp() }
-
-    @objc func resumeInApp() { current()?.resumeInApp() }
-
-    @objc(showMessage:resolver:rejecter:)
-    func showMessage(_ campaignId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.showMessage(campaignId)
-            resolve(nil)
-        }
-    }
-
-    @objc func openInbox() { current()?.openInbox() }
-
-    @objc func closeInbox() { current()?.closeInbox() }
-
-    /// Nil goes back to the workspace's look.
-    @objc(setInboxTheme:)
-    func setInboxTheme(_ theme: NSDictionary?) {
-        current()?.setInboxTheme((theme as? [String: Any]).map(Self.inboxTheme))
-    }
-
-    @objc(getInboxMessages:rejecter:)
-    func getInboxMessages(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in resolve(kirora.getInboxMessages().map(Self.inboxMessageBody)) }
-    }
-
-    @objc(fetchNextInboxPage:rejecter:)
-    func fetchNextInboxPage(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.fetchNextInboxPage()
-            resolve(nil)
-        }
-    }
-
-    @objc(markInboxMessageRead:read:resolver:rejecter:)
-    func markInboxMessageRead(_ messageId: String, read: Bool, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.markInboxMessageRead(messageId, read: read)
-            resolve(nil)
-        }
-    }
-
-    @objc(markAllInboxMessagesRead:rejecter:)
-    func markAllInboxMessagesRead(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.markAllInboxMessagesRead()
-            resolve(nil)
-        }
-    }
-
-    @objc(deleteInboxMessage:resolver:rejecter:)
-    func deleteInboxMessage(_ messageId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.deleteInboxMessage(messageId)
-            resolve(nil)
-        }
-    }
-
-    /// `button`: `primary`, `secondary`, or nil for the message's own link.
-    @objc(openInboxMessage:button:)
-    func openInboxMessage(_ messageId: String, button: String?) {
-        current()?.openInboxMessage(messageId, button: button.flatMap(KiroraInboxButtonType.init(rawValue:)))
-    }
-
-    /// Starts or stops the `KiroraInAppEvent` / `KiroraInboxChange` events. Attaching delivers
-    /// the inbox as it is now. Listeners are added and removed outside the lock: the SDK may
-    /// call one at once.
-    @objc(setInAppEvents:inbox:)
-    func setInAppEvents(_ inApp: Bool, inbox: Bool) {
-        let (kirora, hasInAppListener, hasInboxListener) = locked { (invalidated ? nil : self.kirora, inAppListener != nil, inboxListener != nil) }
-        guard let kirora else { return }
-        if inApp != hasInAppListener {
-            replaceListener(\.inAppListener, with: inApp ? kirora.addInAppListener { [weak self] event in self?.send(Self.inAppEvent, Self.inAppEventBody(event)) } : nil)
-        }
-        if inbox != hasInboxListener {
-            replaceListener(\.inboxListener, with: inbox ? kirora.addInboxListener { [weak self] change in self?.send(Self.inboxEvent, Self.inboxBody(change)) } : nil)
-        }
-    }
-
-    private func stopInAppEvents() {
-        replaceListener(\.inAppListener, with: nil)
-        replaceListener(\.inboxListener, with: nil)
-    }
-
-    /// Keeps `registration` in place of the one before, which stops; or stops it too, once the
-    /// module was invalidated.
-    private func replaceListener(_ listener: ReferenceWritableKeyPath<KiroraSdkModule, KiroraListenerRegistration?>, with registration: KiroraListenerRegistration?) {
-        let stopping = locked { () -> KiroraListenerRegistration? in
-            guard !invalidated || registration == nil else { return registration }
-            defer { self[keyPath: listener] = registration }
-            return self[keyPath: listener]
-        }
-        stopping?.remove()
-    }
-
-    private func sendInAppAction(_ action: KiroraInAppAction) {
-        send(Self.inAppActionEvent, [
-            "action": action.action,
-            "value": action.value ?? NSNull(),
-            "messageId": action.messageId,
-            "dispatchId": action.dispatchId,
-        ])
-    }
-
     /// False, sending nothing, when nothing listens or the module was invalidated.
     @discardableResult
-    private func send(_ event: String, _ body: [String: Any]) -> Bool {
+    func send(_ event: String, _ body: [String: Any]) -> Bool {
         guard locked({ listening && !invalidated }) else { return false }
         sendEvent(withName: event, body: body)
         return true
-    }
-
-    static func inAppEventBody(_ event: KiroraInAppEvent) -> [String: Any] {
-        [
-            "type": event.kind.rawValue,
-            "messageId": event.messageId,
-            "dispatchId": event.dispatchId,
-            "componentId": event.componentId ?? NSNull(),
-            "reason": event.reason ?? NSNull(),
-            "extras": event.extras,
-        ]
-    }
-
-    static func inboxBody(_ change: KiroraInboxState) -> [String: Any] {
-        ["unreadCount": change.unreadCount, "messages": change.messages.map(inboxMessageBody), "hasMore": change.hasMore]
-    }
-
-    static func inboxMessageBody(_ message: KiroraInboxMessage) -> [String: Any] {
-        [
-            "messageId": message.messageId,
-            "dispatchId": message.dispatchId,
-            "title": message.title,
-            "body": message.body ?? NSNull(),
-            "iconUrl": message.iconUrl ?? NSNull(),
-            "imageUrl": message.imageUrl ?? NSNull(),
-            "actionUrl": message.actionUrl ?? NSNull(),
-            "buttons": (message.buttons ?? []).map { ["title": $0.title, "url": $0.url] },
-            // JavaScript writes the date, the same way for both platforms.
-            "sentAt": (message.sentAt.timeIntervalSince1970 * 1000).rounded(),
-            "read": message.read,
-            "deletable": message.deletable,
-        ]
-    }
-
-    /// From `inboxThemeToNative` (inApp.ts), which has checked the types; the SDK checks the values.
-    static func inboxTheme(_ theme: [String: Any]) -> KiroraInboxTheme {
-        let colors = (theme["colors"] as? [String: [String: String]]) ?? [:]
-        return KiroraInboxTheme(
-            colors: colors.compactMapValues { color in
-                guard let light = color["light"], let dark = color["dark"] else { return nil }
-                return KiroraInboxTheme.Color(light: light, dark: dark)
-            },
-            fontFamily: theme["fontFamily"] as? String,
-            baseFontSize: (theme["baseFontSize"] as? NSNumber)?.intValue,
-            borderRadius: (theme["borderRadius"] as? NSNumber)?.intValue,
-            shadow: (theme["shadow"] as? String).flatMap(KiroraInboxTheme.Shadow.init(rawValue:)),
-            mode: (theme["mode"] as? String).flatMap(KiroraInboxTheme.Mode.init(rawValue:)) ?? .system
-        )
     }
 
     // MARK: - Internals
@@ -537,7 +384,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         locked { pending.removeValue(forKey: requestId) }?.answer.resume(returning: value)
     }
 
-    private func current() -> Kirora? { locked { kirora } }
+    func current() -> Kirora? { locked { kirora } }
 
     /// Rejects with the codes `errorFromNative` (NativeBackend.ts) maps to the SDK's errors:
     /// `USER_TOKEN_ERROR`, `KIRORA_API_ERROR` with `status`, `code` and `retryAfterMs` in
@@ -570,7 +417,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     }
 
     /// Runs `work` with the client; what it throws rejects, mapped like `reject`.
-    private func withKirora(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping (Kirora) async throws -> Void) {
+    func withKirora(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping (Kirora) async throws -> Void) {
         guard let kirora = currentOrReject(reject) else { return }
         settle(reject) { try await work(kirora) }
     }
@@ -596,7 +443,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         }
     }
 
-    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+    func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body()

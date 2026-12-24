@@ -1,5 +1,6 @@
 import { createElement, type ReactElement, type ReactNode, useEffect, useState } from 'react';
 import type { ViewProps } from 'react-native';
+import { logError } from './log';
 
 declare const require: (id: string) => any;
 
@@ -33,7 +34,7 @@ function getNativeView(name: NativeViewName): any {
   const { NativeModules, Platform, requireNativeComponent, UIManager } = require('react-native');
   if ((Platform.OS !== 'android' && Platform.OS !== 'ios') || !NativeModules?.KiroraSdk) return null;
   if (!UIManager.hasViewManagerConfig(name)) {
-    console.error(`[Kirora] This build of the app has no ${name} view: rebuild it with the installed @kirora/react-native`);
+    logError(`This build of the app has no ${name} view: rebuild it with the installed @kirora/react-native`);
     nativeViews.set(name, null);
     return null;
   }
@@ -46,7 +47,7 @@ function getNativeView(name: NativeViewName): any {
 function useIsValidId(prop: string, id: unknown): boolean {
   const isValid = typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);
   useEffect(() => {
-    if (!isValid) console.error(`[Kirora] ${prop} must be 1 to 64 letters, digits, hyphens or underscores: ${JSON.stringify(id)}`);
+    if (!isValid) logError(`${prop} must be 1 to 64 letters, digits, hyphens or underscores: ${JSON.stringify(id)}`);
   }, [prop, id, isValid]);
   return isValid;
 }

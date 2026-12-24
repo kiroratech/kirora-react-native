@@ -1,22 +1,11 @@
 import { EMPTY_STATE, type KiroraBackend, type KiroraState } from './backend';
 import { KiroraApiError, KiroraError, UserTokenError } from './errors';
 import { isPlainObject, isThenable, jsonSnapshot, NotJsonError } from './json';
-import {
-  inAppActionFromNative,
-  inAppEventFromNative,
-  inboxMessagesFromNative,
-  inboxStateFromNative,
-  inboxThemeToNative,
-  type NativeInboxTheme
-} from './inApp';
+import { writeError } from './log';
+import { NativeInApp, type NativeInAppModule, type NativeInAppOptions } from './NativeInApp';
 import type {
   AuthenticationFailureReason,
   BeforeSendEvent,
-  KiroraInAppEvent,
-  KiroraInboxButtonType,
-  KiroraInboxMessage,
-  KiroraInboxState,
-  KiroraInboxTheme,
   KiroraOptions,
   NotificationData,
   PushPermission,
@@ -25,7 +14,7 @@ import type {
 import { SDK_VERSION } from './version';
 
 /** The methods of the `KiroraSdk` native module: `android/src/main/java/io/kirora/reactnative`, `ios/`. */
-export interface NativeKiroraModule {
+export interface NativeKiroraModule extends NativeInAppModule {
   /** Answers whether tracking is allowed now: a remembered choice, or the default. */
   configure(options: NativeOptions): Promise<{ trackingConsent?: boolean } | null | void>;
   identify(token: string | null): Promise<void>;
@@ -53,25 +42,11 @@ export interface NativeKiroraModule {
   resolveAnswer(requestId: string, answer: boolean): void;
   /** Starts (or stops) `KiroraNotificationClicked` / `KiroraNotificationReceived` events; taps that arrived earlier follow at once. */
   setNotificationEvents(clicked: boolean, received: boolean): void;
-  pauseInApp(): void;
-  resumeInApp(): void;
-  showMessage(campaignId: string): Promise<void>;
-  openInbox(): void;
-  closeInbox(): void;
-  setInboxTheme(theme: NativeInboxTheme | null): void;
-  getInboxMessages(): Promise<unknown>;
-  fetchNextInboxPage(): Promise<void>;
-  markInboxMessageRead(messageId: string, read: boolean): Promise<void>;
-  markAllInboxMessagesRead(): Promise<void>;
-  deleteInboxMessage(messageId: string): Promise<void>;
-  openInboxMessage(messageId: string, button: string | null): void;
-  /** Starts (or stops) `KiroraInAppEvent` / `KiroraInboxChange` events; the inbox as it is now follows at once. */
-  setInAppEvents(inApp: boolean, inbox: boolean): void;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }
 
-export interface NativeOptions {
+export interface NativeOptions extends NativeInAppOptions {
   clientKey: string;
   apiUrl: string;
   push: boolean;
@@ -88,12 +63,7 @@ export interface NativeOptions {
   defaultChannelName: string | null;
   hasForegroundHandler: boolean;
   hasDeepLinkHandler: boolean;
-  inApp: boolean;
-  inAppStartPaused: boolean;
   linkSchemes: string[];
-  allowCustomHtml: boolean;
-  hasInAppActionHandler: boolean;
-  inboxTheme: NativeInboxTheme | null;
   /** This package's version, sent as `Kirora-SDK: kirora-react-native/<version>`. */
   sdkVersion: string;
 }
@@ -108,9 +78,6 @@ const CLICKED_EVENT = 'KiroraNotificationClicked';
 const RECEIVED_EVENT = 'KiroraNotificationReceived';
 const DEEP_LINK_EVENT = 'KiroraDeepLink';
 const AUTHENTICATION_FAILED_EVENT = 'KiroraAuthenticationFailed';
-const IN_APP_EVENT = 'KiroraInAppEvent';
-const INBOX_EVENT = 'KiroraInboxChange';
-const IN_APP_ACTION_EVENT = 'KiroraInAppAction';
 
 /** What a screen view is called as an event. */
 const SCREEN_VIEWED = 'Screen Viewed';
@@ -180,16 +147,13 @@ const queues = new WeakMap<NativeKiroraModule, NativeQueue>();
  * replaces it right after (a withdrawn consent).
  */
 export class NativeBackend implements KiroraBackend {
+  readonly inApp: NativeInApp;
   private readonly configured: Promise<void>;
   private readonly queue: NativeQueue;
-  private readonly subscriptions: Array<{ remove(): void }> = [];
+  readonly subscriptions: Array<{ remove(): void }> = [];
   private readonly clickListeners = new Set<(data: NotificationData) => void>();
   private readonly receivedListeners = new Set<(data: NotificationData) => void>();
-  private readonly inAppListeners = new Set<(event: KiroraInAppEvent) => void>();
-  private readonly inboxListeners = new Set<(inbox: KiroraInboxState) => void>();
-  /** The inbox as last heard, for a listener added after the first; unknown while none listens. */
-  private inbox?: KiroraInboxState;
-  private destroyed = false;
+  destroyed = false;
   private inBeforeSend = false;
   /** Why the native setup failed, for `identify` to reject with. */
   private setupError?: KiroraError;
@@ -207,8 +171,8 @@ export class NativeBackend implements KiroraBackend {
 
   constructor(
     options: KiroraOptions & { clientKey: string },
-    private readonly native: NativeKiroraModule,
-    private readonly emitter: NativeEventEmitterLike
+    readonly native: NativeKiroraModule,
+    readonly emitter: NativeEventEmitterLike
   ) {
     this.logErrors = options.logLevel !== 'none';
     this.beforeSend = this.callback('beforeSend', options.beforeSend);
@@ -264,32 +228,12 @@ export class NativeBackend implements KiroraBackend {
           this.safely('onAuthenticationFailed', () => onAuthenticationFailed(event.reason)))
       );
     }
-    const handleInAppAction = this.callback('handleInAppAction', options.handleInAppAction);
-    if (handleInAppAction) {
-      this.subscriptions.push(
-        emitter.addListener(IN_APP_ACTION_EVENT, (action: unknown) =>
-          this.safely('handleInAppAction', () => handleInAppAction(inAppActionFromNative(action))))
-      );
-    }
-    // The native module sends these only once `setInAppEvents` turned them on.
-    this.subscriptions.push(
-      emitter.addListener(IN_APP_EVENT, (event: unknown) => {
-        if (this.isReadable('An in-app event', event)) this.deliver(this.inAppListeners, inAppEventFromNative(event), 'an in-app listener');
-      }),
-      emitter.addListener(INBOX_EVENT, (event: unknown) => {
-        // One sent just before the last listener left: nothing would keep it up to date.
-        if (this.inboxListeners.size === 0 || !this.isReadable('An inbox change', event)) return;
-        this.inbox = inboxStateFromNative(event, (message) => this.error(message));
-        this.deliver(this.inboxListeners, this.inbox, 'an inbox listener');
-      })
-    );
-    const inApp = typeof options.inApp === 'object' && options.inApp ? options.inApp : undefined;
+    this.inApp = new NativeInApp(this, options);
     // The bridge takes strings only.
     const schemes = Array.isArray(options.linkSchemes) ? options.linkSchemes.filter((s) => typeof s === 'string') : [];
     if (options.linkSchemes && schemes.length !== options.linkSchemes.length) {
       this.error("linkSchemes takes a list of schemes, such as ['myapp']: the rest is ignored");
     }
-    const inboxTheme = inboxThemeToNative(options.inboxTheme, (message) => this.error(message));
     // The native module sends these only once `setNotificationEvents` turned them on.
     this.subscriptions.push(
       emitter.addListener(CLICKED_EVENT, (data: NotificationData) => this.deliver(this.clickListeners, data)),
@@ -314,12 +258,8 @@ export class NativeBackend implements KiroraBackend {
           defaultChannelName: pushOptions?.defaultChannelName ?? null,
           hasForegroundHandler: !!foreground,
           hasDeepLinkHandler: !!handleDeepLink,
-          inApp: options.inApp !== false,
-          inAppStartPaused: inApp?.startPaused === true,
           linkSchemes: schemes,
-          allowCustomHtml: options.allowCustomHtml === true,
-          hasInAppActionHandler: !!handleInAppAction,
-          inboxTheme,
+          ...this.inApp.nativeOptions,
           sdkVersion: SDK_VERSION
         });
         // Made while an earlier client's calls waited: only that client heard it.
@@ -383,7 +323,7 @@ export class NativeBackend implements KiroraBackend {
    * client is destroyed, whatever it was given. `invalid` rejects without sending: an argument
    * of the wrong type, which the bridge refuses (a crash on Android's old architecture).
    */
-  private async call<T>(send: () => Promise<T>, whenDestroyed: T, invalid?: string): Promise<T> {
+  async call<T>(send: () => Promise<T>, whenDestroyed: T, invalid?: string): Promise<T> {
     if (this.destroyed) return whenDestroyed;
     if (invalid) throw new KiroraError(invalid);
     const pending = this.queue.run(send);
@@ -404,7 +344,7 @@ export class NativeBackend implements KiroraBackend {
    * `ready` if given. What the native module throws is logged: it never reaches the app, as an
    * exception or an unhandled rejection.
    */
-  private fire(what: string, send: () => unknown, ready?: Promise<unknown>): void {
+  fire(what: string, send: () => unknown, ready?: Promise<unknown>): void {
     // Nothing to wait for: send at once, without a promise (the common case, `track`).
     if (!ready && this.queue.idle) {
       this.safely(what, send, 'failed');
@@ -414,7 +354,7 @@ export class NativeBackend implements KiroraBackend {
   }
 
   /** `call`, logging and answering `fallback` instead of rejecting. */
-  private quietly<T>(what: string, send: () => Promise<T>, fallback: T, invalid?: string): Promise<T> {
+  quietly<T>(what: string, send: () => Promise<T>, fallback: T, invalid?: string): Promise<T> {
     return this.call(send, fallback, invalid).catch((e) => {
       this.error(`${what} failed`, e);
       return fallback;
@@ -635,7 +575,7 @@ export class NativeBackend implements KiroraBackend {
    * Hands `data` to the app's listeners; one that throws doesn't stop the others. One added
    * meanwhile isn't called, nor one removed.
    */
-  private deliver<T>(listeners: Set<(data: T) => void>, data: T, what = 'a notification listener'): void {
+  deliver<T>(listeners: Set<(data: T) => void>, data: T, what = 'a notification listener'): void {
     for (const listener of [...listeners]) {
       if (listeners.has(listener)) this.safely(what, () => listener(data));
     }
@@ -645,7 +585,7 @@ export class NativeBackend implements KiroraBackend {
    * Runs the app's callback or a native call (`failed`); an error it throws is logged, never
    * thrown on. False when it threw.
    */
-  private safely(what: string, callback: () => unknown, verb: 'threw' | 'failed' = 'threw'): boolean {
+  safely(what: string, callback: () => unknown, verb: 'threw' | 'failed' = 'threw'): boolean {
     try {
       const result = callback();
       // A promise (a TurboModule, a mock) that rejects later is logged too, never left unhandled.
@@ -658,21 +598,14 @@ export class NativeBackend implements KiroraBackend {
   }
 
   /** The app's callback `name`, if it gave one; anything but a function is logged and ignored. */
-  private callback<T>(name: string, value: T | null | undefined): T | undefined {
+  callback<T>(name: string, value: T | null | undefined): T | undefined {
     if (typeof value === 'function') return value;
     if (value != null) this.error(`${name} is ignored: it must be a function`);
     return undefined;
   }
 
-  /** Whether an event from the native SDK is an object; one that isn't is dropped and logged. */
-  private isReadable(what: string, event: unknown): boolean {
-    if (isPlainObject(event)) return true;
-    this.error(`${what} was dropped: the native SDK must send an object`);
-    return false;
-  }
-
-  private error(message: string, cause?: unknown): void {
-    if (this.logErrors) console.error(`[Kirora] ${message}`, cause ?? '');
+  error(message: string, cause?: unknown): void {
+    if (this.logErrors) writeError(message, cause);
   }
 
   onNewPushToken(token: string): void {
@@ -703,7 +636,7 @@ export class NativeBackend implements KiroraBackend {
    * Adds `listener` as an entry of its own, so one added twice is called twice and removed one at a
    * time. `sync` tells the native SDK when the first is added and the last removed.
    */
-  private subscribe<T>(listeners: Set<(data: T) => void>, listener: (data: T) => void, sync: () => void): () => void {
+  subscribe<T>(listeners: Set<(data: T) => void>, listener: (data: T) => void, sync: () => void): () => void {
     if (this.destroyed) return () => undefined;
     const entry = (data: T) => listener(data);
     listeners.add(entry);
@@ -711,92 +644,6 @@ export class NativeBackend implements KiroraBackend {
     return () => {
       if (listeners.delete(entry) && listeners.size === 0) sync();
     };
-  }
-
-  pauseInApp(): void {
-    if (!this.destroyed) this.fire('pauseInApp', () => this.native.pauseInApp());
-  }
-
-  resumeInApp(): void {
-    if (!this.destroyed) this.fire('resumeInApp', () => this.native.resumeInApp());
-  }
-
-  /** Rejects with Kirora's refusal, or a network problem. */
-  showMessage(campaignId: string): Promise<void> {
-    return this.call(() => this.native.showMessage(campaignId), undefined, missingIdError('showMessage', 'campaign', campaignId));
-  }
-
-  openInbox(): void {
-    if (!this.destroyed) this.fire('openInbox', () => this.native.openInbox());
-  }
-
-  closeInbox(): void {
-    if (!this.destroyed) this.fire('closeInbox', () => this.native.closeInbox());
-  }
-
-  setInboxTheme(theme?: KiroraInboxTheme | null): void {
-    if (this.destroyed) return;
-    const nativeTheme = inboxThemeToNative(theme, (message) => this.error(message));
-    this.fire('setInboxTheme', () => this.native.setInboxTheme(nativeTheme));
-  }
-
-  /** Never rejects. */
-  getInboxMessages(): Promise<KiroraInboxMessage[]> {
-    return this.quietly('getInboxMessages', async () => inboxMessagesFromNative(await this.native.getInboxMessages(), (message) => this.error(message)), []);
-  }
-
-  fetchNextInboxPage(): Promise<void> {
-    return this.call(() => this.native.fetchNextInboxPage(), undefined);
-  }
-
-  markInboxMessageRead(messageId: string, read: boolean): Promise<void> {
-    return this.call(() => this.native.markInboxMessageRead(messageId, read), undefined,
-      missingIdError('markInboxMessageRead', 'message', messageId)
-        ?? (typeof read !== 'boolean' ? 'markInboxMessageRead() takes true or false: the message is unchanged' : undefined));
-  }
-
-  markAllInboxMessagesRead(): Promise<void> {
-    return this.call(() => this.native.markAllInboxMessagesRead(), undefined);
-  }
-
-  deleteInboxMessage(messageId: string): Promise<void> {
-    return this.call(() => this.native.deleteInboxMessage(messageId), undefined, missingIdError('deleteInboxMessage', 'message', messageId));
-  }
-
-  openInboxMessage(messageId: string, button?: KiroraInboxButtonType): void {
-    if (this.destroyed) return;
-    const invalid = missingIdError('openInboxMessage', 'message', messageId)
-      ?? (button != null && button !== 'primary' && button !== 'secondary' ? "openInboxMessage() takes 'primary' or 'secondary' as the button" : undefined);
-    if (invalid) {
-      this.error(invalid);
-      return;
-    }
-    this.fire('openInboxMessage', () => this.native.openInboxMessage(messageId, button ?? null));
-  }
-
-  onInAppEvent(listener: (event: KiroraInAppEvent) => void): () => void {
-    return this.subscribe(this.inAppListeners, listener, () => this.syncInAppEvents());
-  }
-
-  onInboxChange(listener: (inbox: KiroraInboxState) => void): () => void {
-    // A list of its own each time: an app may sort or cut the one it gets.
-    const hear = (inbox: KiroraInboxState) => listener({ ...inbox, messages: [...inbox.messages] });
-    // The native SDK answers the first listener at once; it has nothing new to say to the next.
-    const known = this.destroyed ? undefined : this.inbox;
-    const off = this.subscribe(this.inboxListeners, hear, () => {
-      this.inbox = undefined;
-      this.syncInAppEvents();
-    });
-    if (known) this.safely('an inbox listener', () => hear(known));
-    return off;
-  }
-
-  /** Never after destroy: the native module may serve a newer client by then. */
-  private syncInAppEvents(): void {
-    if (this.destroyed) return;
-    const inApp = this.inAppListeners.size > 0;
-    const inbox = this.inboxListeners.size > 0;
-    this.fire('Turning in-app events on or off', () => this.native.setInAppEvents(inApp, inbox));
   }
 
   /** Never after destroy: the native module may serve a newer client by then. */
@@ -807,10 +654,6 @@ export class NativeBackend implements KiroraBackend {
     this.fire('Turning notification events on or off', () => this.native.setNotificationEvents(clicked, received));
   }
 }
-
-/** Why `id` can't be sent, or undefined when it can. */
-const missingIdError = (method: string, what: string, id: unknown): string | undefined =>
-  typeof id === 'string' && id !== '' ? undefined : `${method}() needs the ${what}'s ID`;
 
 /**
  * A native module's rejection as one of the SDK's errors. The modules reject with a code
