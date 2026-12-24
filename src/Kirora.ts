@@ -1,6 +1,17 @@
 import type { KiroraBackend, KiroraState } from './backend';
 import { NativeBackend, NativeEventEmitterLike, NativeKiroraModule } from './NativeBackend';
-import type { KiroraOptions, NotificationData, PushPermission, PushStatus } from './types';
+import { setErrorLogging } from './log';
+import type {
+  KiroraInAppEvent,
+  KiroraInboxButtonType,
+  KiroraInboxMessage,
+  KiroraInboxState,
+  KiroraInboxTheme,
+  KiroraOptions,
+  NotificationData,
+  PushPermission,
+  PushStatus
+} from './types';
 import { type Unavailable, UnavailableBackend } from './UnavailableBackend';
 
 /** The native module to use instead of the runtime's, for tests. @internal */
@@ -44,12 +55,13 @@ export class Kirora {
 
   constructor(options: KiroraOptions, internals: KiroraInternals = {}) {
     const previous = Kirora.active;
+    setErrorLogging(options.logLevel !== 'none');
     const found = internals.native === undefined ? nativeFromRuntime() : internals.native ?? 'unlinked';
     this.isAvailable = typeof found === 'object';
     if (typeof found === 'object') {
       this.backend = new NativeBackend({ ...options, clientKey: (options.clientKey ?? '').trim() }, found.module, found.emitter);
     } else {
-      this.backend = new UnavailableBackend(options.logLevel !== 'none', found);
+      this.backend = new UnavailableBackend(found);
     }
     Kirora.active = this;
     // After this one's set-up, which replaced the native client: no longer current, the old one
@@ -178,6 +190,102 @@ export class Kirora {
    */
   onPushRegistered(installationId: string): void {
     this.backend.onPushRegistered(installationId);
+  }
+
+  /**
+   * Shows no new in-app message until `resumeInApp()`, for a screen where nothing should interrupt,
+   * such as checkout. A message already on screen stays, and the inbox works as usual.
+   */
+  pauseInApp(): void {
+    this.backend.inApp.pauseInApp();
+  }
+
+  /** Shows what is ready, after `pauseInApp()` or `inApp: { startPaused: true }`. */
+  resumeInApp(): void {
+    this.backend.inApp.resumeInApp();
+  }
+
+  /** Opens Kirora's inbox panel, from a button of your own. Nothing happens when nobody is signed in. */
+  openInbox(): void {
+    this.backend.inApp.openInbox();
+  }
+
+  /** Closes Kirora's inbox panel, if it's open. */
+  closeInbox(): void {
+    this.backend.inApp.closeInbox();
+  }
+
+  /**
+   * Replaces `inboxTheme`, such as when your app's dark mode switch is used. With no theme, the inbox
+   * goes back to the workspace's look.
+   */
+  setInboxTheme(theme?: KiroraInboxTheme | null): void {
+    this.backend.inApp.setInboxTheme(theme);
+  }
+
+  /**
+   * Opens an inbox message's link, or one of its buttons', marks the message read and reports the
+   * click: for a list of your own.
+   */
+  openInboxMessage(messageId: string, button?: KiroraInboxButtonType): void {
+    this.backend.inApp.openInboxMessage(messageId, button);
+  }
+
+  /**
+   * Shows a live campaign's message to the signed-in user now, skipping its audience and
+   * frequency: for a help link, say. The campaign must be set to show on demand. Waits up to 10
+   * seconds for the connection; nothing happens if there is none by then, or while in-app messages
+   * are off or paused. Rejects with `KiroraApiError` when Kirora refuses, or `KiroraError`.
+   */
+  showMessage(campaignId: string): Promise<void> {
+    return this.backend.inApp.showMessage(campaignId);
+  }
+
+  /** The inbox messages loaded so far, newest first. Never rejects: empty when there are none to read. */
+  getInboxMessages(): Promise<KiroraInboxMessage[]> {
+    return this.backend.inApp.getInboxMessages();
+  }
+
+  /**
+   * Loads older messages, which `onInboxChange` then hears. Does nothing when `hasMore` is false.
+   * Rejects when the call fails.
+   */
+  fetchNextInboxPage(): Promise<void> {
+    return this.backend.inApp.fetchNextInboxPage();
+  }
+
+  /** Marks an inbox message read or unread on every device of the user. Rejects when the call fails. */
+  markInboxMessageRead(messageId: string, read: boolean): Promise<void> {
+    return this.backend.inApp.markInboxMessageRead(messageId, read);
+  }
+
+  /** Marks every inbox message read on every device of the user. Rejects when the call fails. */
+  markAllInboxMessagesRead(): Promise<void> {
+    return this.backend.inApp.markAllInboxMessagesRead();
+  }
+
+  /**
+   * Deletes an inbox message on every device of the user. Rejects when Kirora refuses, as it does for
+   * a message whose `deletable` is false.
+   */
+  deleteInboxMessage(messageId: string): Promise<void> {
+    return this.backend.inApp.deleteInboxMessage(messageId);
+  }
+
+  /**
+   * What happens to in-app messages: shown, clicked, dismissed, failed. It only hears; links go to
+   * `handleDeepLink` and app actions to `handleInAppAction`. Returns the unsubscribe.
+   */
+  onInAppEvent(listener: (event: KiroraInAppEvent) => void): () => void {
+    return this.backend.inApp.onInAppEvent(listener);
+  }
+
+  /**
+   * The inbox now, then on every change: for a count on your own button, or your own list. Returns the
+   * unsubscribe.
+   */
+  onInboxChange(listener: (inbox: KiroraInboxState) => void): () => void {
+    return this.backend.inApp.onInboxChange(listener);
   }
 
   /** @internal */

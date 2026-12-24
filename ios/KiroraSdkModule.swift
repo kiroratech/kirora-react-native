@@ -9,7 +9,8 @@ import React
 ///   through `resolveToken`. Late or stale answers are discarded by the SDK.
 /// - `handleDeepLink` and `onForegroundNotification`: asked with an event and answered through
 ///   `resolveAnswer`. With no answer in 1.5 s the SDK acts as if there
-///   were no callback.
+///   were no callback. In-app and inbox links ask `handleDeepLink` too.
+/// - `handleInAppAction`: told with `KiroraInAppAction`, and answers nothing.
 /// - Taps: the SDK reports them itself, then hands them to the tap listener, which sends
 ///   `KiroraNotificationClicked` while JavaScript listens. Taps from before that are held by
 ///   the SDK (the latest ten) and delivered when it does.
@@ -24,15 +25,25 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     static let clickedEvent = "KiroraNotificationClicked"
     static let receivedEvent = "KiroraNotificationReceived"
     static let authenticationFailedEvent = "KiroraAuthenticationFailed"
+    static let inAppEvent = "KiroraInAppEvent"
+    static let inboxEvent = "KiroraInboxChange"
+    static let inAppActionEvent = "KiroraInAppAction"
     /// The SDK stops waiting after this too; answers after it are dropped.
     static let callbackTimeout: TimeInterval = 1.5
 
+    // What isn't private here is for KiroraSdkModule+InApp.swift.
+
     private let lock = NSLock()
-    private var kirora: Kirora?
+    private(set) var kirora: Kirora?
     private var listening = false
     private var clicksOn = false
+    /// At the app's `logLevel`, for this module's own logs.
+    private var log = Log(level: .error)
+    /// The current client's listeners, while JavaScript listens.
+    var inAppListener: KiroraListenerRegistration?
+    var inboxListener: KiroraListenerRegistration?
     /// Set once the bridge tears the module down: a setup still finishing then installs nothing.
-    private var invalidated = false
+    private(set) var invalidated = false
     /// Asks waiting for JavaScript's answer: whether a link was opened, or a push is shown.
     private var pending: [String: (answer: CheckedContinuation<Bool, Never>, fallback: Bool)] = [:]
 
@@ -46,7 +57,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
 
     override func supportedEvents() -> [String]! {
         [Self.tokenRequestEvent, Self.foregroundEvent, Self.deepLinkEvent, Self.clickedEvent, Self.receivedEvent,
-         Self.authenticationFailedEvent]
+         Self.authenticationFailedEvent, Self.inAppEvent, Self.inboxEvent, Self.inAppActionEvent]
     }
 
     override func startObserving() { locked { listening = true } }
@@ -60,6 +71,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
             KiroraWrapper.wrapperDetached()
             clicksOn = false
         }
+        stopInAppEvents()
         takeKirora()?.destroy()
         locked { () -> [(answer: CheckedContinuation<Bool, Never>, fallback: Bool)] in
             defer { pending = [:] }
@@ -75,6 +87,8 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         let string = { (key: String) in options[key] as? String }
         let flag = { (key: String) in (options[key] as? Bool) ?? false }
 
+        let logLevel = LogLevel(rawValue: string("logLevel") ?? "error") ?? .error
+        locked { log = Log(level: logLevel) }
         if let version = string("sdkVersion") {
             KiroraWrapper.setSDK(name: "kirora-react-native", version: version)
         }
@@ -87,7 +101,12 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         }
         var onAuthenticationFailed: (@MainActor @Sendable (AuthenticationFailureReason) -> Void)?
         if flag("hasAuthenticationFailedHandler") {
-            onAuthenticationFailed = { [weak self] reason in self?.authenticationFailed(reason) }
+            onAuthenticationFailed = { [weak self] reason in self?.sendAuthenticationFailed(reason) }
+        }
+        // Only when the app has one: without it, the SDK says such an action failed.
+        var handleInAppAction: (@MainActor @Sendable (KiroraInAppAction) -> Void)?
+        if flag("hasInAppActionHandler") {
+            handleInAppAction = { [weak self] action in self?.sendInAppAction(action) }
         }
         let kiroraOptions = KiroraOptions(
             clientKey: string("clientKey") ?? "",
@@ -97,8 +116,13 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
             requireTrackingConsent: flag("requireTrackingConsent"),
             trackSessions: (options["trackSessions"] as? Bool) ?? true,
             trackAppLifecycle: flag("trackAppLifecycle"),
-            logLevel: LogLevel(rawValue: string("logLevel") ?? "error") ?? .error,
-            apiUrl: string("apiUrl") ?? "https://api.kirora.io"
+            logLevel: logLevel,
+            apiUrl: string("apiUrl") ?? "https://api.kirora.io",
+            inApp: KiroraInAppOptions(enabled: (options["inApp"] as? Bool) ?? true, startPaused: flag("inAppStartPaused")),
+            linkSchemes: (options["linkSchemes"] as? [String]) ?? [],
+            allowCustomHtml: flag("allowCustomHtml"),
+            handleInAppAction: handleInAppAction,
+            inboxTheme: (options["inboxTheme"] as? [String: Any]).map(Self.inboxTheme)
         )
         // Process-wide in the SDK, like taps: they reach it through iOS, not a client.
         var deepLink: (@Sendable (URL) async -> Bool)?
@@ -120,6 +144,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         // A new client starts with no notification events: its JavaScript turns on what it
         // listens for, so taps are held by the SDK until then, not sent to nobody.
         setNotificationEvents(false, received: false)
+        stopInAppEvents()
         let previous = locked { kirora }
         previous?.destroy()
         let created = Kirora(options: kiroraOptions)
@@ -140,16 +165,23 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
 
     @objc(identify:resolver:rejecter:)
     func identify(_ token: String?, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.identify(token.flatMap { $0.isEmpty ? nil : $0 })
+        guard let kirora = currentOrReject(reject) else { return }
+        // Called here, not in the task: it takes its place before the next call arrives, so an
+        // event tracked next never joins the wrong user. The same goes for `logout` and
+        // `setPushConsent`.
+        let signIn = kirora.startIdentify(token.flatMap { $0.isEmpty ? nil : $0 })
+        settle(reject) {
+            try await signIn.value
             resolve(nil)
         }
     }
 
     @objc(logout:rejecter:)
     func logout(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            await kirora.logout()
+        guard let kirora = currentOrReject(reject) else { return }
+        let signOut = kirora.startLogout()
+        settle(reject) {
+            await signOut.value
             resolve(nil)
         }
     }
@@ -160,6 +192,9 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         // A JSON object from JavaScript, already through beforeSend there.
         let properties = propertiesJson.data(using: .utf8)
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        if properties == nil {
+            locked { log }.error("\(name) is tracked without its properties: they can't be read")
+        }
         kirora.track(name, properties: properties ?? [:])
     }
 
@@ -175,8 +210,10 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
 
     @objc(setPushConsent:resolver:rejecter:)
     func setPushConsent(_ granted: Bool, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.setPushConsent(granted)
+        guard let kirora = currentOrReject(reject) else { return }
+        let choice = kirora.startSetPushConsent(granted)
+        settle(reject) {
+            try await choice.value
             resolve(nil)
         }
     }
@@ -193,8 +230,11 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
 
     @objc(setPushEnabled:resolver:rejecter:)
     func setPushEnabled(_ enabled: Bool, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            await kirora.setPushEnabled(enabled)
+        guard let kirora = currentOrReject(reject) else { return }
+        // Not inside the task: the choice is saved now, so closing the app can't lose it.
+        let change = kirora.startSetPushEnabled(enabled)
+        settle(reject) {
+            await change.value
             resolve(nil)
         }
     }
@@ -228,6 +268,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     }
 
     @objc func destroy() {
+        stopInAppEvents()
         takeKirora()?.destroy()
         setNotificationEvents(false, received: false)
         // Nothing to ask any more: pushes show and links open at once, as without callbacks.
@@ -283,7 +324,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         // Process-wide, like the handlers: after invalidate the listener is the next context's
         // (or none, so taps are held), and a call still in flight must not take it back.
         // Turned on only with a client, as on Android. Set outside the lock: attaching delivers
-        // held taps at once, on this thread, to `tapped`, which takes the lock.
+        // held taps at once, on this thread, to `sendTap`, which takes the lock.
         let changed = locked { () -> Bool in
             guard !invalidated, clicksOn != clicked, !clicked || kirora != nil else { return false }
             clicksOn = clicked
@@ -292,29 +333,33 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         guard changed else { return }
         var listener: (@Sendable (KiroraPushTap) -> Void)?
         if clicked {
-            listener = { [weak self] tap in self?.tapped(tap) }
+            listener = { [weak self] tap in self?.sendTap(tap) }
         }
         KiroraWrapper.setTapListener(listener)
     }
 
-    // MARK: - Internals
-
-    private func authenticationFailed(_ reason: AuthenticationFailureReason) {
-        guard locked({ listening }) else { return }
-        sendEvent(withName: Self.authenticationFailedEvent, body: ["reason": reason.rawValue])
+    /// False, sending nothing, when nothing listens or the module was invalidated.
+    @discardableResult
+    func send(_ event: String, _ body: [String: Any]) -> Bool {
+        guard locked({ listening && !invalidated }) else { return false }
+        sendEvent(withName: event, body: body)
+        return true
     }
 
-    private func tapped(_ tap: KiroraPushTap) {
-        guard locked({ listening }) else { return }
-        sendEvent(withName: Self.clickedEvent, body: Self.notificationData(tap.data))
+    // MARK: - Internals
+
+    private func sendAuthenticationFailed(_ reason: AuthenticationFailureReason) {
+        send(Self.authenticationFailedEvent, ["reason": reason.rawValue])
+    }
+
+    private func sendTap(_ tap: KiroraPushTap) {
+        send(Self.clickedEvent, Self.notificationData(tap.data))
     }
 
     private func requestToken(_ requestId: String) {
-        guard locked({ listening }) else {
+        if !send(Self.tokenRequestEvent, ["requestId": requestId]) {
             tokenRequests.fail(requestId, message: "No fetchUserToken is listening")
-            return
         }
-        sendEvent(withName: Self.tokenRequestEvent, body: ["requestId": requestId])
     }
 
     /// Sends `event` and waits for JavaScript's answer: `fallback` without one in 1.5 s, or
@@ -322,21 +367,13 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     private func ask(_ event: String, _ body: [String: Any], fallback: Bool) async -> Bool {
         let requestId = UUID().uuidString
         return await withCheckedContinuation { continuation in
-            let waiting = locked { () -> Bool in
-                guard listening else { return false }
-                pending[requestId] = (continuation, fallback)
-                return true
-            }
-            guard waiting else {
-                continuation.resume(returning: fallback)
-                return
-            }
+            locked { pending[requestId] = (continuation, fallback) }
             var payload = body
             payload["requestId"] = requestId
             // When this ask stops waiting: JavaScript doesn't run the app's callback after it,
             // since the fallback has acted by then (a link already opened, say).
             payload["expiresAt"] = (Date().timeIntervalSince1970 + Self.callbackTimeout) * 1000
-            sendEvent(withName: event, body: payload)
+            guard send(event, payload) else { return answer(requestId, fallback) }
             DispatchQueue.global().asyncAfter(deadline: .now() + Self.callbackTimeout) { [weak self] in
                 self?.answer(requestId, fallback)
             }
@@ -347,7 +384,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         locked { pending.removeValue(forKey: requestId) }?.answer.resume(returning: value)
     }
 
-    private func current() -> Kirora? { locked { kirora } }
+    func current() -> Kirora? { locked { kirora } }
 
     /// Rejects with the codes `errorFromNative` (NativeBackend.ts) maps to the SDK's errors:
     /// `USER_TOKEN_ERROR`, `KIRORA_API_ERROR` with `status`, `code` and `retryAfterMs` in
@@ -370,17 +407,28 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         }
     }
 
-    /// Runs `work` with the client; what it throws rejects, mapped like `reject`.
-    private func withKirora(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping (Kirora) async throws -> Void) {
+    /// The client; without one, rejects and answers nil.
+    private func currentOrReject(_ reject: RCTPromiseRejectBlock) -> Kirora? {
         guard let kirora = current() else {
             reject("NOT_CONFIGURED", "Kirora was not set up", nil)
-            return
+            return nil
         }
+        return kirora
+    }
+
+    /// Runs `work` with the client; what it throws rejects, mapped like `reject`.
+    func withKirora(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping (Kirora) async throws -> Void) {
+        guard let kirora = currentOrReject(reject) else { return }
+        settle(reject) { try await work(kirora) }
+    }
+
+    /// Runs `work`, which resolves the promise; what it throws rejects, mapped like `reject`.
+    private func settle(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping () async throws -> Void) {
         // React Native's promise blocks may be called from any thread once.
         let unchecked = UncheckedWork(work, reject)
         Task {
             do {
-                try await unchecked.work(kirora)
+                try await unchecked.work()
             } catch {
                 Self.reject(unchecked.reject, error)
             }
@@ -395,7 +443,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         }
     }
 
-    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+    func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body()
@@ -421,9 +469,9 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
 /// Work holding React Native's promise blocks, which are safe to call from any thread though
 /// their type doesn't say so.
 private struct UncheckedWork: @unchecked Sendable {
-    let work: (Kirora) async throws -> Void
+    let work: () async throws -> Void
     let reject: RCTPromiseRejectBlock
-    init(_ work: @escaping (Kirora) async throws -> Void, _ reject: @escaping RCTPromiseRejectBlock) {
+    init(_ work: @escaping () async throws -> Void, _ reject: @escaping RCTPromiseRejectBlock) {
         self.work = work
         self.reject = reject
     }

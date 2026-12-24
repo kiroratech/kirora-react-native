@@ -21,7 +21,7 @@ Pod::Spec.new do |s|
   # extension's sources, which are a separate pod.
   s.source_files   = 'ios/*.{h,m,swift}', 'ios/vendor/kirora-ios/Sources/Kirora/**/*.swift'
   s.resource_bundles = { 'Kirora_Privacy' => ['ios/vendor/kirora-ios/Sources/Kirora/PrivacyInfo.xcprivacy'] }
-  s.frameworks     = 'Foundation', 'UIKit', 'UserNotifications'
+  s.frameworks     = 'Foundation', 'UIKit', 'UserNotifications', 'WebKit', 'AVFoundation', 'AVKit', 'Network', 'StoreKit', 'SwiftUI'
 
   if respond_to?(:install_modules_dependencies, true)
     install_modules_dependencies(s)

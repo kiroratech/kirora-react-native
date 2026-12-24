@@ -3,14 +3,27 @@ package io.kirora.reactnative
 // The Android module has no standalone Gradle build (react-android comes from a host app). Run
 // these from one: cd e2e-app/android && ./gradlew :kirora_react-native:testDebugUnitTest
 
+import android.app.Activity
+import android.os.Looper
+import android.view.View
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.facebook.react.bridge.BridgeReactContext
+import com.facebook.react.bridge.JavaOnlyArray
 import com.facebook.react.bridge.JavaOnlyMap
 import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
+import com.facebook.react.uimanager.PointerEvents
+import com.facebook.react.uimanager.ReactPointerEventsView
+import com.kirora.androidsdk.KiroraInternalApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -21,12 +34,18 @@ import org.mockito.Mockito.anyString
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.timeout
 import org.mockito.Mockito.verify
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** The bridge module's own behaviour: what JavaScript hears when Kirora is, or is not, set up. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
+@OptIn(KiroraInternalApi::class)
 class KiroraSdkModuleTest {
     private lateinit var module: KiroraSdkModule
 
@@ -34,8 +53,8 @@ class KiroraSdkModuleTest {
     fun setUp() {
         // ReactApplicationContext is abstract since React Native 0.74; this is its plain subclass.
         val context = BridgeReactContext(ApplicationProvider.getApplicationContext())
-        // Arguments.createMap() builds a native map, which the JVM can't load.
-        module = KiroraSdkModule(context, ::JavaOnlyMap)
+        // Arguments.createMap() and createArray() build native ones, which the JVM can't load.
+        module = KiroraSdkModule(context, ::JavaOnlyMap, ::JavaOnlyArray)
     }
 
     @After
@@ -84,6 +103,31 @@ class KiroraSdkModuleTest {
         assertEquals("NOT_CONFIGURED", rejectedCode { module.getPushStatus(it) })
         assertEquals("NOT_CONFIGURED", rejectedCode { module.setPushEnabled(true, it) })
         assertEquals("NOT_CONFIGURED", rejectedCode { module.requestPushPermission(it) })
+        assertEquals("NOT_CONFIGURED", rejectedCode { module.showMessage("campaign", it) })
+        assertEquals("NOT_CONFIGURED", rejectedCode { module.getInboxMessages(it) })
+        assertEquals("NOT_CONFIGURED", rejectedCode { module.fetchNextInboxPage(it) })
+        assertEquals("NOT_CONFIGURED", rejectedCode { module.markInboxMessageRead("message", true, it) })
+        assertEquals("NOT_CONFIGURED", rejectedCode { module.markAllInboxMessagesRead(it) })
+        assertEquals("NOT_CONFIGURED", rejectedCode { module.deleteInboxMessage("message", it) })
+    }
+
+    @Test
+    fun anIconAColourOrPropertiesItCantUseAreLoggedWithoutTheirValues() {
+        val options = JavaOnlyMap.deepClone(options()).apply {
+            putBoolean("push", true)
+            // So the event isn't kept: the tests share one queue.
+            putBoolean("requireTrackingConsent", true)
+            putString("logLevel", "error")
+            putString("smallIcon", "no_such_icon")
+            putString("accentColor", "orangeish")
+        }
+        module.configure(options, mock(Promise::class.java))
+        module.track("Bad", "{secret")
+        val logs = ShadowLog.getLogsForTag("KiroraSDK").map { it.msg }
+        assertTrue(logs.any { it.startsWith("push.smallIcon is ignored") })
+        assertTrue(logs.any { it.startsWith("push.accentColor is ignored") })
+        assertTrue(logs.any { it.startsWith("Bad is tracked without its properties") })
+        assertFalse(logs.any { it.contains("secret") })
     }
 
     @Test
@@ -101,6 +145,81 @@ class KiroraSdkModuleTest {
         module.onNewPushToken("fcm-1")
         module.onPushRegistered("fid-1")
         module.setNotificationEvents(true, true)
+        inAppCalls()
+    }
+
+    private fun inAppCalls() {
+        module.pauseInApp()
+        module.resumeInApp()
+        module.openInbox()
+        module.closeInbox()
+        module.setInboxTheme(null)
+        module.openInboxMessage("message", "primary")
+        module.setInAppEvents(true, true)
+        module.setInAppEvents(false, false)
+    }
+
+    @Test
+    fun theInAppOptionsAndAThemeAreTaken() {
+        val theme = JavaOnlyMap.of(
+            "colors", JavaOnlyMap.of("accent", JavaOnlyMap.of("light", "#ff5500", "dark", "#ff8800")),
+            "fontFamily", null, "baseFontSize", 18.0, "borderRadius", null, "shadow", "small", "mode", "dark"
+        )
+        val options = options() as JavaOnlyMap
+        options.putBoolean("inApp", true)
+        options.putBoolean("inAppStartPaused", true)
+        options.putBoolean("allowCustomHtml", true)
+        options.putBoolean("hasInAppActionHandler", true)
+        options.putArray("linkSchemes", JavaOnlyArray.of("myapp", "mailto"))
+        options.putMap("inboxTheme", theme)
+        val promise = mock(Promise::class.java)
+        module.configure(options, promise)
+        verify(promise).resolve(any())
+        module.setInboxTheme(theme)
+        inAppCalls()
+    }
+
+    @Test
+    fun theInboxIsEmptyWithNobodySignedIn() {
+        configured()
+        val promise = mock(Promise::class.java)
+        module.getInboxMessages(promise)
+        val messages = ArgumentCaptor.forClass(Any::class.java)
+        verify(promise, timeout(10_000)).resolve(messages.capture())
+        assertEquals(0, (messages.value as ReadableArray).size())
+    }
+
+    /**
+     * JavaScript doesn't wait between calls, and [KiroraSdkModule.track] runs at once: an event must
+     * find the user the calls before it left signed in. Every background thread is kept busy, so a
+     * call that is only handed to one hasn't happened by the time the next is made.
+     */
+    @Test
+    fun identifyAndLogoutHaveTakenEffectWhenTheNextCallArrives() {
+        val options = options() as JavaOnlyMap
+        options.putString("apiUrl", "http://127.0.0.1:1") // nothing listens there
+        module.configure(options, mock(Promise::class.java))
+        val kirora = module.kirora!!
+        val threads = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+        val busy = CountDownLatch(threads)
+        val release = CountDownLatch(1)
+        repeat(threads) {
+            CoroutineScope(Dispatchers.Default).launch {
+                busy.countDown()
+                release.await()
+            }
+        }
+        try {
+            assertTrue(busy.await(10, TimeUnit.SECONDS))
+            module.identify("token-a", mock(Promise::class.java))
+            assertTrue("signed in when identify() returns", kirora.isIdentified)
+            module.logout(mock(Promise::class.java))
+            assertFalse("signed out when logout() returns", kirora.isIdentified)
+            module.identify("token-b", mock(Promise::class.java))
+            assertTrue("signed in again after a logout()", kirora.isIdentified)
+        } finally {
+            release.countDown()
+        }
     }
 
     @Test
@@ -130,6 +249,37 @@ class KiroraSdkModuleTest {
         module.configure(JavaOnlyMap(), broken) // required keys missing
         verify(broken).reject(anyString(), any(String::class.java), any(Throwable::class.java))
         assertEquals("NOT_CONFIGURED", rejectedCode { module.logout(it) })
+    }
+
+    @Test
+    fun touchesPassThroughAnElementsMarker() {
+        val marker: View = KiroraElementMarkerView(ApplicationProvider.getApplicationContext())
+        assertEquals(PointerEvents.NONE, (marker as ReactPointerEventsView).pointerEvents)
+    }
+
+    /** The SDK tells each height once: one React Native can't take yet must not be lost. */
+    @Test
+    fun aPlacementsHeightIsSentAgainOnceReactNativeCanTakeIt() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        var ready = false
+        val sent = mutableListOf<Float>()
+        val placement = KiroraPlacementHost(activity) { _, height -> ready.also { if (it) sent += height } }
+        val report = placement.content.onHeightChange!!
+        report(80)
+        report(120)
+        val root = FrameLayout(activity)
+        activity.setContentView(root)
+        // The view alone: the SDK's own, drawn with Compose, isn't under test.
+        placement.removeAllViews()
+        root.addView(placement)
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertEquals(emptyList<Float>(), sent)
+        ready = true
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertEquals(listOf(120 / activity.resources.displayMetrics.density), sent)
+        report(0)
+        assertEquals(0f, sent.last())
+        assertEquals(2, sent.size)
     }
 
     @Test

@@ -38,10 +38,17 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test -- --ci
-      - name: The bundled kirora-ios matches its tag
-        run: scripts/check-bundled-ios.sh
       - name: Release plan tests
         run: node --test scripts/release-plan.test.mjs
+
+  # On its own, so the iOS build still runs while the copy is from unreleased code. The release
+  # workflow checks it again before publishing.
+  bundled-ios:
+    name: The bundled kirora-ios matches its tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-bundled-ios.sh
 
   android:
     name: Android (e2e-app)

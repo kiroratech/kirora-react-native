@@ -12,5 +12,6 @@ class KiroraSdkPackage : ReactPackage {
     override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
         listOf(KiroraSdkModule(reactContext))
 
-    override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> = emptyList()
+    override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
+        listOf(KiroraPlacementManager(), KiroraInboxButtonManager(), KiroraInboxManager(), KiroraElementMarkerManager())
 }

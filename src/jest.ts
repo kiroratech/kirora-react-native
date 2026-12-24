@@ -6,11 +6,13 @@
  * ```
  *
  * Every method is a `jest.fn()` that answers what a working, signed-out SDK would, so tests can
- * assert on calls (`expect(kirora.track).toHaveBeenCalledWith('Order Completed', …)`).
+ * assert on calls (`expect(kirora.track).toHaveBeenCalledWith('Order Completed', …)`). The components
+ * draw nothing, except `KiroraElement`, which draws its children.
  */
 import { EMPTY_STATE, type KiroraState } from './backend';
-import type { KiroraOptions } from './types';
+import type { KiroraInAppEvent, KiroraInboxButtonType, KiroraInboxMessage, KiroraInboxState, KiroraInboxTheme, KiroraOptions } from './types';
 
+export { KiroraElement, KiroraInbox, KiroraInboxButton, KiroraPlacement } from './jestComponents';
 export { KiroraApiError, KiroraError, UserTokenError } from './errors';
 export { SDK_VERSION } from './version';
 
@@ -42,4 +44,18 @@ export class Kirora {
   onNotificationReceived = jest.fn((_listener: (data: Record<string, string>) => void) => () => undefined);
   onNewPushToken = jest.fn((_token: string) => undefined);
   onPushRegistered = jest.fn((_installationId: string) => undefined);
+  pauseInApp = jest.fn(() => undefined);
+  resumeInApp = jest.fn(() => undefined);
+  showMessage = jest.fn(async (_campaignId: string) => undefined);
+  openInbox = jest.fn(() => undefined);
+  closeInbox = jest.fn(() => undefined);
+  setInboxTheme = jest.fn((_theme?: KiroraInboxTheme | null) => undefined);
+  getInboxMessages = jest.fn(async (): Promise<KiroraInboxMessage[]> => []);
+  fetchNextInboxPage = jest.fn(async () => undefined);
+  markInboxMessageRead = jest.fn(async (_messageId: string, _read: boolean) => undefined);
+  markAllInboxMessagesRead = jest.fn(async () => undefined);
+  deleteInboxMessage = jest.fn(async (_messageId: string) => undefined);
+  openInboxMessage = jest.fn((_messageId: string, _button?: KiroraInboxButtonType) => undefined);
+  onInAppEvent = jest.fn((_listener: (event: KiroraInAppEvent) => void) => () => undefined);
+  onInboxChange = jest.fn((_listener: (inbox: KiroraInboxState) => void) => () => undefined);
 }
