@@ -47,9 +47,19 @@ test('a placement takes no room until its message says how tall it is, and none 
   // An empty bordered box would show otherwise.
   expect(styleOf(view())).toMatchObject({ minHeight: 0, paddingTop: 0, paddingBottom: 0, borderTopWidth: 0, borderBottomWidth: 0 });
   tell(107);
-  expect(styleOf(view())).toEqual({ height: 107, marginVertical: 12, alignSelf: 'stretch' });
+  expect(styleOf(view())).toEqual({ height: 107, minHeight: 107, maxHeight: 107, marginVertical: 12, alignSelf: 'stretch' });
   tell(0);
   expect(styleOf(view())).toMatchObject({ height: 0, marginTop: 0 });
+});
+
+test('a placement is as tall as its message with a style that would stretch it', () => {
+  const style = { flex: 1, minHeight: 200, aspectRatio: 2 };
+  const out = render(createElement(kirora.KiroraPlacement, { placementId: 'home_top', style }));
+  const view = () => out.root.findByType('KiroraPlacement' as any);
+  // React Native keeps to minHeight and maxHeight whatever `flex` says. `flex` stays, for the width in a row.
+  expect(styleOf(view())).toMatchObject({ flex: 1, height: 0, minHeight: 0, maxHeight: 0, aspectRatio: undefined });
+  act(() => view().props.onKiroraHeightChange({ nativeEvent: { height: 107 } }));
+  expect(styleOf(view())).toMatchObject({ flex: 1, height: 107, minHeight: 107, maxHeight: 107, aspectRatio: undefined });
 });
 
 test("a placement whose ID changes doesn't keep the last message's height", () => {

@@ -18,6 +18,15 @@ public struct KiroraInAppOptions: Sendable, Equatable {
     public static let off = KiroraInAppOptions(enabled: false)
 }
 
+/// Light or dark mode, for ``KiroraOptions/colorScheme`` and ``KiroraInboxTheme/mode``.
+public enum KiroraColorScheme: String, Sendable, Equatable {
+    /// As the device is set, or the app's `Info.plist`. Something drawn in the app's own
+    /// screen (an inline message, the inbox list or button) follows that screen.
+    case system
+    case light
+    case dark
+}
+
 /// What happened to an in-app message, for ``Kirora/addInAppListener(_:)``. Never the
 /// answers or the content.
 public struct KiroraInAppEvent: Sendable, Equatable {
@@ -116,15 +125,8 @@ public struct KiroraInboxTheme: Sendable, Equatable {
         case none, small, large
     }
 
-    public enum Mode: String, Sendable, Equatable {
-        /// As the device is set.
-        case system
-        case light
-        case dark
-    }
-
     /// Any of the theme's colour names, such as `background`, `text`, `accent`,
-    /// `buttonText`, `link`, `mutedText` or `error`.
+    /// `buttonText`, `mutedText` or `error`.
     public var colors: [String: Color]
     /// A font the app bundles, by its name, such as `"Inter"`.
     public var fontFamily: String?
@@ -135,12 +137,13 @@ public struct KiroraInboxTheme: Sendable, Equatable {
     public var borderRadius: Int?
     /// The panel fills the screen on iPhone and iPad, so for now nothing in it is raised.
     public var shadow: Shadow?
-    /// `light` or `dark` for an app with its own dark-mode switch.
-    public var mode: Mode
+    /// Light or dark mode for the inbox alone. `nil`, the default, follows
+    /// ``KiroraOptions/colorScheme``; any other value wins over it, `system` included.
+    public var mode: KiroraColorScheme?
 
     public init(
         colors: [String: Color] = [:], fontFamily: String? = nil, baseFontSize: Int? = nil,
-        borderRadius: Int? = nil, shadow: Shadow? = nil, mode: Mode = .system
+        borderRadius: Int? = nil, shadow: Shadow? = nil, mode: KiroraColorScheme? = nil
     ) {
         self.colors = colors
         self.fontFamily = fontFamily
@@ -216,10 +219,13 @@ extension Kirora {
     /// button. Nothing happens when nobody is signed in or in-app messages are off.
     public func openInbox() {
         guard let inApp else { return }
-        Task {
-            // After what was asked before it: just after identify(), its user's inbox.
-            guard await settled(inApp), await inApp.inApp.hasInbox else { return }
-            await inApp.inApp.deps.presenter.openInbox(self)
+        openingInbox.withLock { opening in
+            opening?.cancel()
+            opening = Task {
+                // After what was asked before it: just after identify(), its user's inbox.
+                guard await settled(inApp), await inApp.inApp.hasInbox else { return }
+                await inApp.inApp.deps.presenter.openInbox(self)
+            }
         }
     }
 
@@ -235,15 +241,24 @@ extension Kirora {
         Task { await inApp.inApp.refreshInbox() }
     }
 
-    /// Replaces ``KiroraOptions/inboxTheme``, such as when the app's own dark-mode switch
-    /// is used: the inbox button and an open panel are drawn again with it at once. `nil`
-    /// goes back to the workspace's look. It never fails.
+    /// Replaces ``KiroraOptions/colorScheme``, such as when the app's own dark-mode switch
+    /// is used. A message on screen and an open inbox change at once, and the user keeps
+    /// their answers and their step. It isn't saved: set it again each time the app starts.
+    public func setColorScheme(_ scheme: KiroraColorScheme) {
+        guard inAppListeners.setColorScheme(scheme), let presenter = inApp?.inApp.deps.presenter else { return }
+        Task { await presenter.colorSchemeChanged() }
+    }
+
+    /// Replaces ``KiroraOptions/inboxTheme``: the inbox button and an open panel are drawn
+    /// again with it at once. `nil` goes back to the workspace's look. It never fails.
     public func setInboxTheme(_ theme: KiroraInboxTheme?) {
         inAppListeners.setTheme(theme)
     }
 
-    /// Closes the SDK's inbox panel, if it's open.
+    /// Closes the SDK's inbox panel, if it's open or an ``openInbox()`` is still waiting for
+    /// a sign-in.
     public func closeInbox() {
+        openingInbox.current?.cancel()
         guard let presenter = inApp?.inApp.deps.presenter else { return }
         Task { await presenter.closeInbox() }
     }
@@ -286,18 +301,18 @@ extension Kirora {
     /// - Throws: ``KiroraError`` when there's no such message, nobody is signed in, or
     ///   Kirora didn't record it.
     public func markInboxMessageRead(_ messageId: String, read: Bool = true) async throws {
-        try await inboxCall { try await $0.markRead(messageId, read: read) }
+        try await beginMarkInboxMessageRead(messageId, read: read).value
     }
 
     /// Every message read, on every device of the user.
     public func markAllInboxMessagesRead() async throws {
-        try await inboxCall { try await $0.markAllRead() }
+        try await beginMarkAllInboxMessagesRead().value
     }
 
     /// Deletes it on every device of the user. Kirora refuses when the workspace doesn't
     /// allow deleting, or the message is transactional (``KiroraInboxMessage/deletable``).
     public func deleteInboxMessage(_ messageId: String) async throws {
-        try await inboxCall { try await $0.deleteInboxMessage(messageId) }
+        try await beginDeleteInboxMessage(messageId).value
     }
 
     /// Loads the next older messages, for your own list reaching its end: the inbox
@@ -316,12 +331,49 @@ extension Kirora {
         }
     }
 
+    // The inbox changes, whose place in the order and user are fixed before these return: for
+    // the methods above, the wrappers, and the SDK's panel (`fromPanel`).
+
+    func beginMarkInboxMessageRead(_ messageId: String, read: Bool, fromPanel: Bool = false) -> Task<Void, Error> {
+        beginInboxChange(fromPanel) { try await $0.markRead(messageId, read: read, as: $1) }
+    }
+
+    func beginMarkAllInboxMessagesRead(fromPanel: Bool = false) -> Task<Void, Error> {
+        beginInboxChange(fromPanel) { try await $0.markAllRead(as: $1) }
+    }
+
+    func beginDeleteInboxMessage(_ messageId: String, fromPanel: Bool = false) -> Task<Void, Error> {
+        beginInboxChange(fromPanel) { try await $0.deleteInboxMessage(messageId, as: $1) }
+    }
+
+    /// Makes a change, and ends as Kirora's answer to it does.
+    private func beginInboxChange(
+        _ fromPanel: Bool, _ make: @escaping @Sendable (InApp, String?) async throws -> Task<Void, Error>
+    ) -> Task<Void, Error> {
+        let making = makeInboxChange(fromPanel: fromPanel, make)
+        return Task { try await making.value.value }
+    }
+
+    /// Runs `make`, given the user's subject, after the changes called before it. It ends once
+    /// the change is made here, so the next needn't wait for Kirora's answer.
+    private func makeInboxChange<Made: Sendable>(
+        fromPanel: Bool, _ make: @escaping @Sendable (InApp, String?) async throws -> Made
+    ) -> Task<Made, Error> {
+        guard let inApp else { return Task { throw inAppOff } }
+        let finding = identity.startFindingInboxUser(within: inApp.inApp.deps.timing.streamWait)
+        return inboxChanges.start {
+            let subject = try await finding.value?.subject
+            await inApp.run(.flush)
+            return try await Identity.$callerHearsFailures.withValue(!fromPanel) { try await make(inApp.inApp, subject) }
+        }
+    }
+
     /// Runs an inbox method the app called, which hears its failure; or, `fromPanel`, one the
     /// SDK's panel did, whose token failures the app hears from `onAuthenticationFailed`.
     func inboxCall<Answer: Sendable>(fromPanel: Bool = false, _ body: @Sendable (InApp) async throws -> Answer) async throws -> Answer {
-        guard let inApp else { throw KiroraError("in-app messages are off") }
+        guard let inApp else { throw inAppOff }
         // After what was asked before it: just after identify(), its user's inbox.
-        guard await settled(inApp) else { throw KiroraError("the sign-in is taking too long; try again") }
+        guard await settled(inApp) else { throw signInTooSlow }
         return try await Identity.$callerHearsFailures.withValue(!fromPanel) { try await body(inApp.inApp) }
     }
 
@@ -329,17 +381,23 @@ extension Kirora {
     /// marked read, the tap reported, and the link goes to ``KiroraOptions/handleDeepLink``
     /// first, then the system. For the app's own list.
     public func openInboxMessage(_ messageId: String, button: KiroraInboxButtonType? = nil) {
-        Task { await openInboxLink(messageId, button: button) }
+        beginOpeningInboxMessage(messageId, button: button)
     }
 
-    /// The same, for the SDK's list. Answers whether its link opened in the app.
+    /// The same, for the SDK's list. It marks the message read in its place among the inbox
+    /// changes. The task answers whether its link opened in the app.
     @discardableResult
-    func openInboxLink(_ messageId: String, button: KiroraInboxButtonType?) async -> Bool {
-        guard let inApp else { return false }
-        await inApp.run(.flush)
-        return await inApp.inApp.openInboxMessage(messageId, button: button?.index)
+    func beginOpeningInboxMessage(_ messageId: String, button: KiroraInboxButtonType?) -> Task<Bool, Never> {
+        let making = makeInboxChange(fromPanel: true) { try await $0.openInboxMessage(messageId, button: button?.index, as: $1) }
+        return Task {
+            guard let opening = try? await making.value else { return false }
+            return await opening.value
+        }
     }
 }
+
+private let inAppOff = KiroraError("in-app messages are off")
+let signInTooSlow = KiroraError("the sign-in is taking too long; try again")
 
 /// The app's in-app and inbox listeners, and the inbox as they last heard it.
 final class InAppListeners: Sendable {
@@ -351,6 +409,8 @@ final class InAppListeners: Sendable {
         var look: InboxLook?
         /// The app's `inboxTheme`, as checked, over `look`.
         var theme: CheckedInboxTheme?
+        /// The app's `colorScheme`, for messages, and the inbox unless `theme` has a mode.
+        var colorScheme = KiroraColorScheme.system
         var status = InboxStatus.off
         var statusWatchers: [UUID: AppListener<InboxStatus>] = [:]
     }
@@ -366,12 +426,28 @@ final class InAppListeners: Sendable {
 
     var inbox: KiroraInboxState { state.current.latest }
     var status: InboxStatus { state.current.status }
-    /// The workspace's look with the app's theme over it, as the SDK's inbox draws it. Over
-    /// the SDK's own until the workspace's arrives; nil with neither.
+    var colorScheme: KiroraColorScheme { state.current.colorScheme }
+    /// The workspace's look with the app's theme and colour scheme over it, as the SDK's
+    /// inbox draws it. Over the SDK's own until the workspace's arrives; nil with none.
     var look: InboxLook? {
-        let (look, theme) = state.withLock { ($0.look, $0.theme) }
-        guard let theme else { return look }
-        return (look ?? .own).with(theme)
+        let (look, theme, scheme) = state.withLock { ($0.look, $0.theme, $0.colorScheme) }
+        guard theme != nil || scheme != .system else { return look }
+        var shown = look ?? .own
+        shown.colorScheme = scheme
+        return theme.map(shown.with) ?? shown
+    }
+
+    /// `colorScheme` and `setColorScheme(_:)`: the button and an open panel hear it at once.
+    /// False when it was that already.
+    @discardableResult
+    func setColorScheme(_ scheme: KiroraColorScheme) -> Bool {
+        state.withLock { state in
+            guard state.colorScheme != scheme else { return false }
+            state.colorScheme = scheme
+            // An inbox with a mode of its own looks the same.
+            if state.theme?.mode == nil { state.inbox.values.forEach { $0.send(state.latest) } }
+            return true
+        }
     }
 
     /// `inboxTheme` and `setInboxTheme(_:)`: the button and an open panel hear it at once.

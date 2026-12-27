@@ -10,6 +10,8 @@
   methods: `openInbox`, `closeInbox`, `setInboxTheme`, `onInboxChange`, `getInboxMessages`,
   `fetchNextInboxPage`, `markInboxMessageRead`, `markAllInboxMessagesRead`, `deleteInboxMessage`
   and `openInboxMessage`.
+- Light and dark mode for in-app messages and the inbox. New option: `colorScheme`. New method:
+  `setColorScheme`.
 - Components: `KiroraPlacement`, `KiroraElement`, `KiroraInboxButton` and `KiroraInbox`.
 - `handleDeepLink` is also asked about links in in-app and inbox messages.
 - Fixed: `identify()`, `logout()`, `setPushConsent()` and `track()` calls made one after the other could

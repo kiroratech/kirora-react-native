@@ -19,6 +19,12 @@ extension KiroraSdkModule {
 
     @objc func closeInbox() { current()?.closeInbox() }
 
+    @objc(setColorScheme:)
+    func setColorScheme(_ scheme: String) {
+        guard let scheme = KiroraColorScheme(rawValue: scheme) else { return }
+        current()?.setColorScheme(scheme)
+    }
+
     /// Nil goes back to the workspace's look.
     @objc(setInboxTheme:)
     func setInboxTheme(_ theme: NSDictionary?) {
@@ -40,24 +46,25 @@ extension KiroraSdkModule {
 
     @objc(markInboxMessageRead:read:resolver:rejecter:)
     func markInboxMessageRead(_ messageId: String, read: Bool, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.markInboxMessageRead(messageId, read: read)
-            resolve(nil)
-        }
+        changeInbox(resolve, reject) { $0.startMarkInboxMessageRead(messageId, read: read) }
     }
 
     @objc(markAllInboxMessagesRead:rejecter:)
     func markAllInboxMessagesRead(_ resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.markAllInboxMessagesRead()
-            resolve(nil)
-        }
+        changeInbox(resolve, reject) { $0.startMarkAllInboxMessagesRead() }
     }
 
     @objc(deleteInboxMessage:resolver:rejecter:)
     func deleteInboxMessage(_ messageId: String, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
-        withKirora(reject) { kirora in
-            try await kirora.deleteInboxMessage(messageId)
+        changeInbox(resolve, reject) { $0.startDeleteInboxMessage(messageId) }
+    }
+
+    /// Calls `start` here, not in a task: the change takes its place before the next call arrives.
+    private func changeInbox(_ resolve: @escaping RCTPromiseResolveBlock, _ reject: @escaping RCTPromiseRejectBlock, _ start: (Kirora) -> Task<Void, Error>) {
+        guard let kirora = currentOrReject(reject) else { return }
+        let change = start(kirora)
+        settle(reject) {
+            try await change.value
             resolve(nil)
         }
     }
@@ -154,7 +161,7 @@ extension KiroraSdkModule {
             baseFontSize: (theme["baseFontSize"] as? NSNumber)?.intValue,
             borderRadius: (theme["borderRadius"] as? NSNumber)?.intValue,
             shadow: (theme["shadow"] as? String).flatMap(KiroraInboxTheme.Shadow.init(rawValue:)),
-            mode: (theme["mode"] as? String).flatMap(KiroraInboxTheme.Mode.init(rawValue:)) ?? .system
+            mode: (theme["mode"] as? String).flatMap(KiroraColorScheme.init(rawValue:))
         )
     }
 }

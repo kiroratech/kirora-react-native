@@ -30,7 +30,15 @@ import com.kirora.androidsdk.ui.KiroraPlacementView
  * view, drawn with Compose, is measured here, once on screen and each time it asks.
  */
 internal open class SdkViewHost<V : View>(context: Context, val content: V, private val wrapContent: Boolean = false) : FrameLayout(context) {
-    private val layOutRunnable = Runnable { layOutContent() }
+    /**
+     * Lays out this view too, where React Native put it. Its parents won't, and until it is, Android
+     * doesn't pass on what `content` asks for next.
+     */
+    private val layOutRunnable = Runnable {
+        forceLayout()
+        measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY))
+        layout(left, top, right, bottom)
+    }
 
     init {
         addView(content)
@@ -39,7 +47,15 @@ internal open class SdkViewHost<V : View>(context: Context, val content: V, priv
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
         setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
 
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) = layOutContent()
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        if (!isAttachedToWindow) return
+        val mode = if (wrapContent) MeasureSpec.AT_MOST else MeasureSpec.EXACTLY
+        content.measure(MeasureSpec.makeMeasureSpec(width, mode), MeasureSpec.makeMeasureSpec(height, mode))
+        // In the middle, when it's smaller.
+        val x = (width - content.measuredWidth) / 2
+        val y = (height - content.measuredHeight) / 2
+        content.layout(x, y, x + content.measuredWidth, y + content.measuredHeight)
+    }
 
     override fun requestLayout() {
         super.requestLayout()
@@ -59,16 +75,6 @@ internal open class SdkViewHost<V : View>(context: Context, val content: V, priv
     private fun layOutSoon() {
         removeCallbacks(layOutRunnable)
         post(layOutRunnable)
-    }
-
-    private fun layOutContent() {
-        if (!isAttachedToWindow) return
-        val mode = if (wrapContent) MeasureSpec.AT_MOST else MeasureSpec.EXACTLY
-        content.measure(MeasureSpec.makeMeasureSpec(width, mode), MeasureSpec.makeMeasureSpec(height, mode))
-        // In the middle, when it's smaller.
-        val x = (width - content.measuredWidth) / 2
-        val y = (height - content.measuredHeight) / 2
-        content.layout(x, y, x + content.measuredWidth, y + content.measuredHeight)
     }
 }
 

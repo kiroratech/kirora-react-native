@@ -4,6 +4,7 @@ import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
 import com.kirora.androidsdk.Kirora
+import com.kirora.androidsdk.model.KiroraColorScheme
 import com.kirora.androidsdk.model.KiroraInAppAction
 import com.kirora.androidsdk.model.KiroraInAppEvent
 import com.kirora.androidsdk.model.KiroraInboxButtonType
@@ -128,10 +129,14 @@ internal fun ReadableMap.toInboxTheme(): KiroraInboxTheme {
             "large" -> KiroraInboxTheme.Shadow.LARGE
             else -> null
         },
-        mode = when (stringOrNull("mode")) {
-            "light" -> KiroraInboxTheme.Mode.LIGHT
-            "dark" -> KiroraInboxTheme.Mode.DARK
-            else -> KiroraInboxTheme.Mode.SYSTEM
-        }
+        mode = colorScheme(stringOrNull("mode"))
     )
+}
+
+/** Null when it's left out: an inbox theme without a mode follows the options' `colorScheme`. */
+internal fun colorScheme(scheme: String?): KiroraColorScheme? = when (scheme) {
+    "system" -> KiroraColorScheme.SYSTEM
+    "light" -> KiroraColorScheme.LIGHT
+    "dark" -> KiroraColorScheme.DARK
+    else -> null
 }

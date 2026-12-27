@@ -1,5 +1,6 @@
 import type { KiroraInAppBackend } from './backend';
 import {
+  colorSchemeToNative,
   inAppActionFromNative,
   inAppEventFromNative,
   inboxMessagesFromNative,
@@ -10,6 +11,7 @@ import {
 import { isPlainObject } from './json';
 import type { NativeBackend } from './NativeBackend';
 import type {
+  KiroraColorScheme,
   KiroraInAppEvent,
   KiroraInboxButtonType,
   KiroraInboxMessage,
@@ -25,6 +27,7 @@ export interface NativeInAppModule {
   showMessage(campaignId: string): Promise<void>;
   openInbox(): void;
   closeInbox(): void;
+  setColorScheme(scheme: KiroraColorScheme): void;
   setInboxTheme(theme: NativeInboxTheme | null): void;
   getInboxMessages(): Promise<unknown>;
   fetchNextInboxPage(): Promise<void>;
@@ -42,6 +45,7 @@ export interface NativeInAppOptions {
   inAppStartPaused: boolean;
   allowCustomHtml: boolean;
   hasInAppActionHandler: boolean;
+  colorScheme: KiroraColorScheme | null;
   inboxTheme: NativeInboxTheme | null;
 }
 
@@ -90,6 +94,7 @@ export class NativeInApp implements KiroraInAppBackend {
       inAppStartPaused: inApp?.startPaused === true,
       allowCustomHtml: options.allowCustomHtml === true,
       hasInAppActionHandler: !!handleInAppAction,
+      colorScheme: options.colorScheme == null ? null : colorSchemeToNative(options.colorScheme, this.warn),
       inboxTheme: inboxThemeToNative(options.inboxTheme, this.warn)
     };
   }
@@ -113,6 +118,13 @@ export class NativeInApp implements KiroraInAppBackend {
 
   closeInbox(): void {
     this.fire('closeInbox', () => this.host.native.closeInbox());
+  }
+
+  /** An invalid scheme changes nothing. */
+  setColorScheme(scheme: KiroraColorScheme): void {
+    if (this.host.destroyed) return;
+    const nativeScheme = colorSchemeToNative(scheme, this.warn);
+    if (nativeScheme) this.fire('setColorScheme', () => this.host.native.setColorScheme(nativeScheme));
   }
 
   setInboxTheme(theme?: KiroraInboxTheme | null): void {

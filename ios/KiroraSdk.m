@@ -38,6 +38,7 @@ RCT_EXTERN_METHOD(showMessage:(NSString *)campaignId
                   rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(openInbox)
 RCT_EXTERN_METHOD(closeInbox)
+RCT_EXTERN_METHOD(setColorScheme:(NSString *)scheme)
 RCT_EXTERN_METHOD(setInboxTheme:(NSDictionary *)theme)
 RCT_EXTERN_METHOD(getInboxMessages:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(fetchNextInboxPage:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)

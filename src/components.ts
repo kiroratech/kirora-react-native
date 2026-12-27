@@ -67,9 +67,15 @@ export function KiroraPlacement(props: KiroraPlacementProps): ReactElement | nul
   return NativeView && isValid ? createElement(SizedPlacement, { ...props, NativeView, key: props.placementId }) : null;
 }
 
+/**
+ * Over the app's style: exactly this tall. `flex: 1` would win over `height` alone, and is left in
+ * because in a row it gives the width.
+ */
+const exactHeight = (height: number) => ({ height, minHeight: height, maxHeight: height, aspectRatio: undefined });
+
 /** Over the app's style while there is no message: each of these would leave a gap. */
 const NO_ROOM = {
-  height: 0, minHeight: 0, marginTop: 0, marginBottom: 0, paddingTop: 0, paddingBottom: 0, borderTopWidth: 0, borderBottomWidth: 0
+  ...exactHeight(0), marginTop: 0, marginBottom: 0, paddingTop: 0, paddingBottom: 0, borderTopWidth: 0, borderBottomWidth: 0
 };
 
 function SizedPlacement({ NativeView, placementId, style, ...props }: KiroraPlacementProps & { NativeView: any }): ReactElement {
@@ -78,7 +84,7 @@ function SizedPlacement({ NativeView, placementId, style, ...props }: KiroraPlac
     ...props,
     placementId,
     // It needs its width even with no height: the message is measured at it.
-    style: [{ alignSelf: 'stretch' }, style, height > 0 ? { height } : NO_ROOM],
+    style: [{ alignSelf: 'stretch' }, style, height > 0 ? exactHeight(height) : NO_ROOM],
     onKiroraHeightChange: (event: { nativeEvent: { height: number } }) => setHeight(event.nativeEvent.height)
   });
 }

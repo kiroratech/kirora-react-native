@@ -1,5 +1,6 @@
 import { isPlainObject } from './json';
 import type {
+  KiroraColorScheme,
   KiroraInAppAction,
   KiroraInAppEvent,
   KiroraInAppEventType,
@@ -8,18 +9,28 @@ import type {
   KiroraInboxTheme
 } from './types';
 
-/** An inbox theme as it crosses to the native SDK: every colour for both modes, nulls for what's left out. */
+/** An inbox theme as it crosses to the native SDK: every colour for both modes, nulls for what's left out or invalid. */
 export interface NativeInboxTheme {
   colors: Record<string, { light: string; dark: string }>;
   fontFamily: string | null;
   baseFontSize: number | null;
   borderRadius: number | null;
   shadow: string | null;
-  mode: string;
+  mode: KiroraColorScheme | null;
 }
 
 const SHADOWS = ['none', 'small', 'large'];
-const MODES = ['system', 'light', 'dark'];
+const COLOR_SCHEMES = ['system', 'light', 'dark'];
+const COLOR_SCHEMES_TEXT = "'system', 'light' or 'dark'";
+
+const isOneOf = (names: string[]) => (value: string) => names.includes(value);
+
+/** `scheme`, or null when it's invalid, which is `warn`ed about. */
+export function colorSchemeToNative(scheme: KiroraColorScheme, warn: (message: string) => void): KiroraColorScheme | null {
+  if (isOneOf(COLOR_SCHEMES)(scheme)) return scheme;
+  warn(`colorScheme ignored: it must be ${COLOR_SCHEMES_TEXT}`);
+  return null;
+}
 
 /**
  * `theme` for the bridge, which needs exact types: a value of the wrong type is left out and
@@ -39,7 +50,6 @@ export function inboxThemeToNative(theme: KiroraInboxTheme | null | undefined, w
     return null;
   };
   const isWholeNumber = (value: number) => Number.isInteger(value);
-  const isOneOf = (names: string[]) => (value: string) => names.includes(value);
   const nativeColors: NativeInboxTheme['colors'] = {};
   const givenColors = validOrNull('colors', colors, isPlainObject, 'an object') ?? {};
   for (const [name, color] of Object.entries(givenColors)) {
@@ -56,7 +66,8 @@ export function inboxThemeToNative(theme: KiroraInboxTheme | null | undefined, w
     baseFontSize: validOrNull('baseFontSize', baseFontSize, isWholeNumber, 'a whole number'),
     borderRadius: validOrNull('borderRadius', borderRadius, isWholeNumber, 'a whole number'),
     shadow: validOrNull<string>('shadow', shadow, isOneOf(SHADOWS), "'none', 'small' or 'large'"),
-    mode: validOrNull<string>('mode', mode, isOneOf(MODES), "'system', 'light' or 'dark'") ?? 'system'
+    // Null isn't `system`: the inbox then follows `colorScheme`.
+    mode: validOrNull('mode', mode, isOneOf(COLOR_SCHEMES), COLOR_SCHEMES_TEXT)
   };
 }
 

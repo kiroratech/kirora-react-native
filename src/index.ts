@@ -5,6 +5,7 @@ export { KiroraApiError, KiroraError, UserTokenError } from './errors';
 export type { KiroraState } from './backend';
 export type {
   AuthenticationFailureReason,
+  KiroraColorScheme,
   KiroraInAppAction,
   KiroraInAppEvent,
   KiroraInAppEventType,

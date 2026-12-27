@@ -25,6 +25,7 @@ class UnavailableInApp implements KiroraInAppBackend {
   resumeInApp(): void {}
   openInbox(): void {}
   closeInbox(): void {}
+  setColorScheme(): void {}
   setInboxTheme(): void {}
   openInboxMessage(): void {}
   async showMessage(): Promise<void> {}

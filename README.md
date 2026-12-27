@@ -349,6 +349,21 @@ A placement is as wide as its parent and as tall as its message. With no message
 `KiroraElement` is a `View`, so it takes a `style` and always shows its children. A tooltip waits
 until its element is on screen, and a tour scrolls to an element further down a `ScrollView`.
 
+### Light and dark mode
+
+In-app messages and the inbox follow the device's light or dark setting. If your app is always light
+or always dark, set `colorScheme: 'light'` or `colorScheme: 'dark'` in the options.
+
+If your app has its own dark mode switch, call `setColorScheme()` when it changes. A message already
+on screen changes too. The choice isn't saved, so set it each time your app starts:
+
+```ts
+kirora.setColorScheme('dark');   // 'light', 'dark' or 'system'
+```
+
+On iOS, most messages are drawn in the SDK's own window, so they don't follow a light or dark style
+that your app forces on its own windows. Set `colorScheme` to match.
+
 ### The inbox
 
 ```tsx
@@ -362,12 +377,15 @@ Keep the button at least 48 by 48, its size by default. `KiroraInbox` fills its 
 by itself, so don't put it in a `ScrollView`. For your own button, call `openInbox()` and
 `closeInbox()`.
 
-`inboxTheme` restyles the button, the panel and the list over your workspace's theme. If your app
-has its own dark mode switch, call `setInboxTheme()` when it changes:
+`inboxTheme` restyles the button, the panel and the list over your workspace's theme. Change it later
+with `setInboxTheme()`:
 
 ```ts
-kirora.setInboxTheme({ mode: 'dark', colors: { accent: { light: '#2950d9', dark: '#7c9bff' } } });
+kirora.setInboxTheme({ colors: { accent: { light: '#2950d9', dark: '#7c9bff' } } });
 ```
+
+The inbox is light or dark as `colorScheme` says. Set the theme's `mode` only if the inbox should
+look different from your messages.
 
 To draw your own list, listen to the inbox. Show each whole title and body, and offer Delete only
 where `deletable` is true.

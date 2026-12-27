@@ -10,7 +10,7 @@
  * draw nothing, except `KiroraElement`, which draws its children.
  */
 import { EMPTY_STATE, type KiroraState } from './backend';
-import type { KiroraInAppEvent, KiroraInboxButtonType, KiroraInboxMessage, KiroraInboxState, KiroraInboxTheme, KiroraOptions } from './types';
+import type { KiroraColorScheme, KiroraInAppEvent, KiroraInboxButtonType, KiroraInboxMessage, KiroraInboxState, KiroraInboxTheme, KiroraOptions } from './types';
 
 export { KiroraElement, KiroraInbox, KiroraInboxButton, KiroraPlacement } from './jestComponents';
 export { KiroraApiError, KiroraError, UserTokenError } from './errors';
@@ -49,6 +49,7 @@ export class Kirora {
   showMessage = jest.fn(async (_campaignId: string) => undefined);
   openInbox = jest.fn(() => undefined);
   closeInbox = jest.fn(() => undefined);
+  setColorScheme = jest.fn((_scheme: KiroraColorScheme) => undefined);
   setInboxTheme = jest.fn((_theme?: KiroraInboxTheme | null) => undefined);
   getInboxMessages = jest.fn(async (): Promise<KiroraInboxMessage[]> => []);
   fetchNextInboxPage = jest.fn(async () => undefined);

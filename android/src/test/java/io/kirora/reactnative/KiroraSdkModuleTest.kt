@@ -18,6 +18,7 @@ import com.facebook.react.bridge.WritableMap
 import com.facebook.react.uimanager.PointerEvents
 import com.facebook.react.uimanager.ReactPointerEventsView
 import com.kirora.androidsdk.KiroraInternalApi
+import com.kirora.androidsdk.model.KiroraColorScheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -153,6 +154,7 @@ class KiroraSdkModuleTest {
         module.resumeInApp()
         module.openInbox()
         module.closeInbox()
+        module.setColorScheme("dark")
         module.setInboxTheme(null)
         module.openInboxMessage("message", "primary")
         module.setInAppEvents(true, true)
@@ -171,12 +173,21 @@ class KiroraSdkModuleTest {
         options.putBoolean("allowCustomHtml", true)
         options.putBoolean("hasInAppActionHandler", true)
         options.putArray("linkSchemes", JavaOnlyArray.of("myapp", "mailto"))
+        options.putString("colorScheme", "light")
         options.putMap("inboxTheme", theme)
         val promise = mock(Promise::class.java)
         module.configure(options, promise)
         verify(promise).resolve(any())
         module.setInboxTheme(theme)
         inAppCalls()
+    }
+
+    /** Left out isn't `system`: the inbox then follows the options' `colorScheme`. */
+    @Test
+    fun anInboxThemeKeepsAModeOnlyWhenItHasOne() {
+        assertEquals(null, JavaOnlyMap.of("mode", null).toInboxTheme().mode)
+        assertEquals(KiroraColorScheme.SYSTEM, JavaOnlyMap.of("mode", "system").toInboxTheme().mode)
+        assertEquals(KiroraColorScheme.DARK, JavaOnlyMap.of("mode", "dark").toInboxTheme().mode)
     }
 
     @Test
@@ -280,6 +291,31 @@ class KiroraSdkModuleTest {
         report(0)
         assertEquals(0f, sent.last())
         assertEquals(2, sent.size)
+    }
+
+    /** As the inbox button's does once somebody signs in, with React Native's parents ignoring it. */
+    @Test
+    fun aViewThatGrowsOnScreenIsLaidOutAgain() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        var size = 0
+        val content = object : View(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = setMeasuredDimension(size, size)
+        }
+        val host = SdkViewHost(activity, content, wrapContent = true)
+        val parent = object : FrameLayout(activity) {
+            override fun requestLayout() = Unit
+            override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) = Unit
+        }
+        activity.setContentView(parent)
+        parent.addView(host)
+        host.layout(0, 0, 48, 48)
+        for (next in listOf(0, 20, 40)) {
+            size = next
+            content.requestLayout()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(next, content.width)
+        }
+        assertEquals("in the middle", 4, content.left)
     }
 
     @Test

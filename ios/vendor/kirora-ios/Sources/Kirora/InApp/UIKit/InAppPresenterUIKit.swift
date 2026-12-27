@@ -19,8 +19,13 @@ final class UIKitInAppPresenter: InAppPresenter {
 
     func bringIntoView(_ elementId: String) async { await InAppElements.returnTo(elementId) }
 
+    func colorSchemeChanged() async {
+        await MainActor.run { InAppMessageController.onScreen.values.forEach { $0.applyColorScheme() } }
+    }
+
     func openInbox(_ client: Kirora) async {
-        await MainActor.run { InboxPanelWindow.open(client) }
+        // Closed meanwhile: checked here, so a close either cancels this or finds the panel.
+        await MainActor.run { if !Task.isCancelled { InboxPanelWindow.open(client) } }
     }
 
     func closeInbox() async {
@@ -66,6 +71,7 @@ final class InAppMessageController: NSObject, InAppDrawing {
     private let style: InAppStyle
     private var builder: InAppComponentBuilder!
     private let done: (InAppPresentation) -> Void
+    private let colorScheme: @Sendable () -> KiroraColorScheme
 
     private var window: InAppWindow?
     /// The view everything is drawn in: the window's root, or the placement's.
@@ -125,6 +131,7 @@ final class InAppMessageController: NSObject, InAppDrawing {
     private init(_ message: InAppMessage, showing: InAppShowing, done: @escaping (InAppPresentation) -> Void) {
         self.message = message
         self.done = done
+        colorScheme = showing.colorScheme
         style = InAppStyle(theme: message.theme, rightToLeft: message.rightToLeft)
         frame = InAppMessageFrame(message, style: style)
         super.init()
@@ -169,9 +176,16 @@ final class InAppMessageController: NSObject, InAppDrawing {
             host = root.view
         }
         self.host = host
+        applyColorScheme()
         frame.build(in: host)
         watch(host)
         return true
+    }
+
+    /// Light or dark as the app says. On its whole window, for what opens over it too; an
+    /// inline message has only its place in the app's screen.
+    fileprivate func applyColorScheme() {
+        (window ?? host)?.overrideUserInterfaceStyle = colorScheme().interfaceStyle
     }
 
     /// Hears what the frame, the app and the system say while it's on screen.

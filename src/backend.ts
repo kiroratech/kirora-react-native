@@ -1,4 +1,5 @@
 import type {
+  KiroraColorScheme,
   KiroraInAppEvent,
   KiroraInboxButtonType,
   KiroraInboxMessage,
@@ -63,6 +64,7 @@ export interface KiroraInAppBackend {
   resumeInApp(): void;
   openInbox(): void;
   closeInbox(): void;
+  setColorScheme(scheme: KiroraColorScheme): void;
   setInboxTheme(theme?: KiroraInboxTheme | null): void;
   openInboxMessage(messageId: string, button?: KiroraInboxButtonType): void;
   showMessage(campaignId: string): Promise<void>;

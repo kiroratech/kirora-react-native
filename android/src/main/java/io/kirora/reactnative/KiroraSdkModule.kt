@@ -15,6 +15,7 @@ import com.kirora.androidsdk.Kirora
 import com.kirora.androidsdk.KiroraInternalApi
 import com.kirora.androidsdk.model.AuthFailureReason
 import com.kirora.androidsdk.model.KiroraApiError
+import com.kirora.androidsdk.model.KiroraColorScheme
 import com.kirora.androidsdk.model.KiroraInAppOptions
 import com.kirora.androidsdk.model.KiroraOptions
 import com.kirora.androidsdk.model.KiroraPushOptions
@@ -128,6 +129,7 @@ class KiroraSdkModule(
                     // Only when the app has one: without it, the SDK says such an action failed.
                     handleInAppAction = if (options.flag("hasInAppActionHandler")) inAppBridge::sendAction else null,
                     linkSchemes = options.stringSet("linkSchemes"),
+                    colorScheme = colorScheme(options.stringOrNull("colorScheme")) ?: KiroraColorScheme.SYSTEM,
                     inboxTheme = options.mapOrNull("inboxTheme")?.toInboxTheme()
                 )
             )
@@ -319,6 +321,11 @@ class KiroraSdkModule(
     @ReactMethod
     fun closeInbox() {
         kirora?.closeInbox()
+    }
+
+    @ReactMethod
+    fun setColorScheme(scheme: String) {
+        colorScheme(scheme)?.let { kirora?.setColorScheme(it) }
     }
 
     /** Null goes back to the workspace's look. */

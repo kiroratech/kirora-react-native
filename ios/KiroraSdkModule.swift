@@ -122,6 +122,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
             linkSchemes: (options["linkSchemes"] as? [String]) ?? [],
             allowCustomHtml: flag("allowCustomHtml"),
             handleInAppAction: handleInAppAction,
+            colorScheme: string("colorScheme").flatMap(KiroraColorScheme.init(rawValue:)) ?? .system,
             inboxTheme: (options["inboxTheme"] as? [String: Any]).map(Self.inboxTheme)
         )
         // Process-wide in the SDK, like taps: they reach it through iOS, not a client.
@@ -167,8 +168,8 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     func identify(_ token: String?, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
         guard let kirora = currentOrReject(reject) else { return }
         // Called here, not in the task: it takes its place before the next call arrives, so an
-        // event tracked next never joins the wrong user. The same goes for `logout` and
-        // `setPushConsent`.
+        // event tracked next never joins the wrong user. The same goes for `logout`,
+        // `setPushConsent` and the inbox changes.
         let signIn = kirora.startIdentify(token.flatMap { $0.isEmpty ? nil : $0 })
         settle(reject) {
             try await signIn.value
@@ -408,7 +409,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     }
 
     /// The client; without one, rejects and answers nil.
-    private func currentOrReject(_ reject: RCTPromiseRejectBlock) -> Kirora? {
+    func currentOrReject(_ reject: RCTPromiseRejectBlock) -> Kirora? {
         guard let kirora = current() else {
             reject("NOT_CONFIGURED", "Kirora was not set up", nil)
             return nil
@@ -423,7 +424,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
     }
 
     /// Runs `work`, which resolves the promise; what it throws rejects, mapped like `reject`.
-    private func settle(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping () async throws -> Void) {
+    func settle(_ reject: @escaping RCTPromiseRejectBlock, _ work: @escaping () async throws -> Void) {
         // React Native's promise blocks may be called from any thread once.
         let unchecked = UncheckedWork(work, reject)
         Task {

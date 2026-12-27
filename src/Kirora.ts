@@ -2,6 +2,7 @@ import type { KiroraBackend, KiroraState } from './backend';
 import { NativeBackend, NativeEventEmitterLike, NativeKiroraModule } from './NativeBackend';
 import { setErrorLogging } from './log';
 import type {
+  KiroraColorScheme,
   KiroraInAppEvent,
   KiroraInboxButtonType,
   KiroraInboxMessage,
@@ -216,9 +217,15 @@ export class Kirora {
   }
 
   /**
-   * Replaces `inboxTheme`, such as when your app's dark mode switch is used. With no theme, the inbox
-   * goes back to the workspace's look.
+   * Replaces `colorScheme`, such as when your app's dark mode switch is used. A message on screen and
+   * an open inbox change at once, and the user keeps their answers and place. It isn't saved: set it
+   * each time the app starts.
    */
+  setColorScheme(scheme: KiroraColorScheme): void {
+    this.backend.inApp.setColorScheme(scheme);
+  }
+
+  /** Replaces `inboxTheme`. With no theme, the inbox goes back to the workspace's look. */
   setInboxTheme(theme?: KiroraInboxTheme | null): void {
     this.backend.inApp.setInboxTheme(theme);
   }

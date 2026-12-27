@@ -114,6 +114,9 @@ export interface KiroraInboxState {
   hasMore: boolean;
 }
 
+/** Light, dark, or as the device is set. */
+export type KiroraColorScheme = 'system' | 'light' | 'dark';
+
 /**
  * How Kirora's inbox button, panel and list look. What's set here wins over the workspace's theme;
  * what's left out keeps it. It never changes in-app messages. An invalid value is logged and left
@@ -132,8 +135,8 @@ export interface KiroraInboxTheme {
   /** 0 to 64. */
   borderRadius?: number;
   shadow?: 'none' | 'small' | 'large';
-  /** `light` or `dark` for an app with its own dark mode switch. Default `system`. */
-  mode?: 'system' | 'light' | 'dark';
+  /** For an inbox drawn differently from in-app messages. Left out, it follows `colorScheme`. */
+  mode?: KiroraColorScheme;
 }
 
 export interface KiroraOptions {
@@ -199,6 +202,11 @@ export interface KiroraOptions {
    * it such an action fails.
    */
   handleInAppAction?: (action: KiroraInAppAction) => void;
+  /**
+   * How in-app messages and the inbox are drawn, for an app with its own dark mode switch. Change it
+   * later with `setColorScheme()`. Default `system`.
+   */
+  colorScheme?: KiroraColorScheme;
   /** Restyles Kirora's inbox button, panel and list. Change it later with `setInboxTheme()`. */
   inboxTheme?: KiroraInboxTheme;
   /**

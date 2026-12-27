@@ -98,6 +98,9 @@ class FakeNative implements NativeKiroraModule {
   closeInbox() {
     this.calls.push(['closeInbox']);
   }
+  setColorScheme(scheme: string) {
+    this.calls.push(['setColorScheme', scheme]);
+  }
   setInboxTheme(theme: unknown) {
     this.calls.push(['setInboxTheme', theme]);
   }
@@ -180,6 +183,7 @@ test('the native SDK is configured with the options, key trimmed', async () => {
     linkSchemes: [],
     allowCustomHtml: false,
     hasInAppActionHandler: false,
+    colorScheme: null,
     inboxTheme: null,
     sdkVersion: SDK_VERSION
   });
@@ -1044,6 +1048,7 @@ describe('in-app messages and the inbox', () => {
       linkSchemes: ['myapp'],
       allowCustomHtml: true,
       handleInAppAction: () => undefined,
+      colorScheme: 'light',
       inboxTheme: { colors: { accent: '#f50', text: { light: '#000', dark: '#fff' } }, baseFontSize: 18, mode: 'dark' }
     });
     await k.getState();
@@ -1053,6 +1058,7 @@ describe('in-app messages and the inbox', () => {
       linkSchemes: ['myapp'],
       allowCustomHtml: true,
       hasInAppActionHandler: true,
+      colorScheme: 'light',
       inboxTheme: {
         colors: { accent: { light: '#f50', dark: '#f50' }, text: { light: '#000', dark: '#fff' } },
         fontFamily: null,
@@ -1074,11 +1080,35 @@ describe('in-app messages and the inbox', () => {
     const k = make();
     k.setInboxTheme({ colors: { text: 5 as any, accent: '#fff' }, baseFontSize: 14.5, shadow: 'huge' as any, borderRadius: 8 });
     expect(native.calls.pop()).toEqual(['setInboxTheme', {
-      colors: { accent: { light: '#fff', dark: '#fff' } }, fontFamily: null, baseFontSize: null, borderRadius: 8, shadow: null, mode: 'system'
+      colors: { accent: { light: '#fff', dark: '#fff' } }, fontFamily: null, baseFontSize: null, borderRadius: 8, shadow: null, mode: null
     }]);
     expect(log).toHaveBeenCalledTimes(3);
     k.setInboxTheme();
     expect(native.calls.pop()).toEqual(['setInboxTheme', null]);
+  });
+
+  test("an inbox theme's mode is sent only when the app sets one, 'system' included", () => {
+    const k = make();
+    const sentMode = (mode?: 'system') => {
+      k.setInboxTheme({ mode });
+      return (native.calls.pop() as any)[1].mode;
+    };
+    expect(sentMode()).toBeNull();
+    expect(sentMode('system')).toBe('system');
+  });
+
+  test('an invalid colorScheme is logged and changes nothing', async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make({ colorScheme: 'night' as any });
+    await k.getState();
+    expect(native.configured?.colorScheme).toBeNull();
+    k.setColorScheme('dark');
+    expect(native.calls.pop()).toEqual(['setColorScheme', 'dark']);
+    native.calls = [];
+    k.setColorScheme('night' as any);
+    k.setColorScheme(undefined as any);
+    expect(native.calls).toEqual([]);
+    expect(log).toHaveBeenCalledTimes(3);
   });
 
   test('its calls reach the native SDK', async () => {
@@ -1280,6 +1310,7 @@ describe('in-app messages and the inbox', () => {
     off();
     k.onInAppEvent(() => undefined);
     k.pauseInApp();
+    k.setColorScheme('dark');
     k.setInboxTheme({ mode: 'dark' });
     expect(native.calls).toEqual([]);
   });
