@@ -1,7 +1,7 @@
 # Kirora React Native example
 
 A single-screen Android app that exercises the SDK: sign in, track events and screens, in-app messages, the inbox, consent, and push.
-All the SDK code is in [`App.tsx`](App.tsx).
+All the SDK code is in [`App.tsx`](App.tsx). It matches the Flutter and Android examples.
 
 ## Run
 
