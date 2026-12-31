@@ -1,17 +1,31 @@
 import { EMPTY_STATE, type KiroraBackend, type KiroraState } from './backend';
 import { KiroraApiError, KiroraError, UserTokenError } from './errors';
 import { isPlainObject, isThenable, jsonSnapshot, NotJsonError } from './json';
-import type { AuthenticationFailureReason, BeforeSendEvent, KiroraOptions, NotificationData, PushPermission, PushStatus } from './types';
+import { writeError } from './log';
+import { NativeInApp, type NativeInAppModule, type NativeInAppOptions } from './NativeInApp';
+import type {
+  AuthenticationFailureReason,
+  BeforeSendEvent,
+  KiroraOptions,
+  NotificationData,
+  PushPermission,
+  PushStatus
+} from './types';
 import { SDK_VERSION } from './version';
 
 /** The methods of the `KiroraSdk` native module: `android/src/main/java/io/kirora/reactnative`, `ios/`. */
-export interface NativeKiroraModule {
+export interface NativeKiroraModule extends NativeInAppModule {
   /** Answers whether tracking is allowed now: a remembered choice, or the default. */
   configure(options: NativeOptions): Promise<{ trackingConsent?: boolean } | null | void>;
   identify(token: string | null): Promise<void>;
   logout(): Promise<void>;
-  track(name: string, propertiesJson: string): void;
-  trackScreenView(name: string): void;
+  /**
+   * `propertiesJson`: the event as the app recorded it, only for in-app messages to match on the
+   * device. `storedPropertiesJson`: the event as `beforeSend` left it, to store and send. When it is
+   * null, nothing is stored.
+   */
+  track(name: string, propertiesJson: string, storedPropertiesJson: string | null): void;
+  trackScreenView(name: string, storedPropertiesJson: string | null): void;
   setTrackingConsent(granted: boolean): void;
   /** Resolves once Kirora recorded it; rejects like `identify`. */
   setPushConsent(granted: boolean): Promise<void>;
@@ -37,7 +51,7 @@ export interface NativeKiroraModule {
   removeListeners(count: number): void;
 }
 
-export interface NativeOptions {
+export interface NativeOptions extends NativeInAppOptions {
   clientKey: string;
   apiUrl: string;
   push: boolean;
@@ -54,6 +68,7 @@ export interface NativeOptions {
   defaultChannelName: string | null;
   hasForegroundHandler: boolean;
   hasDeepLinkHandler: boolean;
+  linkSchemes: string[];
   /** This package's version, sent as `Kirora-SDK: kirora-react-native/<version>`. */
   sdkVersion: string;
 }
@@ -69,23 +84,26 @@ const RECEIVED_EVENT = 'KiroraNotificationReceived';
 const DEEP_LINK_EVENT = 'KiroraDeepLink';
 const AUTHENTICATION_FAILED_EVENT = 'KiroraAuthenticationFailed';
 
+/** What a screen view is called as an event. */
+const SCREEN_VIEWED = 'Screen Viewed';
+
 /** A question from the native SDK: `expiresAt` is when it stops waiting and acts on its own. */
 interface NativeAsk {
   requestId: string;
   expiresAt?: number;
 }
 
-/** An app event as it crosses to the native SDK. */
+/** An app event as the app recorded it, with a JSON copy of its properties. */
 type AppEvent = Omit<BeforeSendEvent, 'context'>;
 
 /**
  * The calls into one native module, in the order they were made, shared by every client: they
  * drive one native SDK. A call goes at once while nothing waits. An app event waiting for setup's
- * consent answer (see `track`) holds the calls made after it, a newer client's `configure`
+ * consent answer (see `sendEvent`) holds the calls made after it, a newer client's `configure`
  * included, so it reaches the client and user that were current when it was tracked.
  */
 class NativeQueue {
-  /** Refusals of tracking, on any client: a waiting event goes only if none came since. */
+  /** Refusals of tracking, on any client: a waiting event is stored only if none came since. */
   refusals = 0;
   private waiting = 0;
   /** Settles once the last queued call has been sent (not answered). */
@@ -117,16 +135,26 @@ class NativeQueue {
     });
     return result;
   }
+
+  /** Runs `callback` now. The calls made in it wait until the call being sent has gone. */
+  holdCallsDuring<T>(callback: () => T): T {
+    this.waiting++;
+    try {
+      return callback();
+    } finally {
+      this.waiting--;
+    }
+  }
 }
 
 const queues = new WeakMap<NativeKiroraModule, NativeQueue>();
 
 /**
- * Hands every call to the native Kirora Android or iOS SDK. `fetchUserToken`, `handleDeepLink`
- * and `onForegroundNotification` stay in JavaScript: the native SDK asks with an event, and the
- * answer goes back with `resolveToken` or `resolveAnswer`. `beforeSend`
- * runs here, on the events the app tracks, before they cross. Notification opens are reported
- * by the native SDK on its own.
+ * Hands every call to the native Kirora Android or iOS SDK. `fetchUserToken`, `handleDeepLink`,
+ * `handleInAppAction` and `onForegroundNotification` stay in JavaScript: the native SDK asks with
+ * an event, and the answer goes back with `resolveToken` or `resolveAnswer`. `beforeSend` runs here
+ * too, and decides what is stored: in-app messages match the event as the app recorded it.
+ * Notification opens are reported by the native SDK on its own.
  *
  * Every call goes to the native module at once, not after `configure` settles (unless an event
  * waits, see `NativeQueue`): the module runs calls in order, after the `configure` this client
@@ -134,12 +162,13 @@ const queues = new WeakMap<NativeKiroraModule, NativeQueue>();
  * replaces it right after (a withdrawn consent).
  */
 export class NativeBackend implements KiroraBackend {
+  readonly inApp: NativeInApp;
   private readonly configured: Promise<void>;
   private readonly queue: NativeQueue;
-  private readonly subscriptions: Array<{ remove(): void }> = [];
+  readonly subscriptions: Array<{ remove(): void }> = [];
   private readonly clickListeners = new Set<(data: NotificationData) => void>();
   private readonly receivedListeners = new Set<(data: NotificationData) => void>();
-  private destroyed = false;
+  destroyed = false;
   private inBeforeSend = false;
   /** Why the native setup failed, for `identify` to reject with. */
   private setupError?: KiroraError;
@@ -155,15 +184,15 @@ export class NativeBackend implements KiroraBackend {
 
   constructor(
     options: KiroraOptions & { clientKey: string },
-    private readonly native: NativeKiroraModule,
-    private readonly emitter: NativeEventEmitterLike
+    readonly native: NativeKiroraModule,
+    readonly emitter: NativeEventEmitterLike
   ) {
-    this.beforeSend = typeof options.beforeSend === 'function' ? options.beforeSend : undefined;
     this.logErrors = options.logLevel !== 'none';
+    this.beforeSend = this.callback('beforeSend', options.beforeSend);
     const queue = queues.get(native) ?? new NativeQueue();
     queues.set(native, queue);
     this.queue = queue;
-    const fetchUserToken = options.fetchUserToken;
+    const fetchUserToken = this.callback('fetchUserToken', options.fetchUserToken);
     if (fetchUserToken) {
       // An empty answer fails the request on the native side.
       this.subscriptions.push(emitter.addListener(TOKEN_REQUEST_EVENT, (event: NativeAsk) => {
@@ -195,23 +224,28 @@ export class NativeBackend implements KiroraBackend {
       if ('channelId' in pushOptions) this.error('push.channelId is ignored: it is now push.defaultChannelId');
       if ('channelName' in pushOptions) this.error('push.channelName is ignored: it is now push.defaultChannelName');
     }
-    const foreground = pushOptions?.onForegroundNotification;
+    const foreground = this.callback('push.onForegroundNotification', pushOptions?.onForegroundNotification);
     if (foreground) {
-      this.answer(FOREGROUND_EVENT, 'onForegroundNotification', true,
+      this.answerAsk(FOREGROUND_EVENT, 'onForegroundNotification', true,
         async (event: NativeAsk & { data: NotificationData }) => (await foreground(event.data)) !== false);
     }
-    const handleDeepLink = typeof options.handleDeepLink === 'function' ? options.handleDeepLink : undefined;
+    const handleDeepLink = this.callback('handleDeepLink', options.handleDeepLink);
     if (handleDeepLink) {
-      this.answer(DEEP_LINK_EVENT, 'handleDeepLink', false,
+      this.answerAsk(DEEP_LINK_EVENT, 'handleDeepLink', false,
         async (event: NativeAsk & { url: string }) => (await handleDeepLink(event.url)) === true);
     }
-    const onAuthenticationFailed =
-      typeof options.onAuthenticationFailed === 'function' ? options.onAuthenticationFailed : undefined;
+    const onAuthenticationFailed = this.callback('onAuthenticationFailed', options.onAuthenticationFailed);
     if (onAuthenticationFailed) {
       this.subscriptions.push(
         emitter.addListener(AUTHENTICATION_FAILED_EVENT, (event: { reason: AuthenticationFailureReason }) =>
           this.safely('onAuthenticationFailed', () => onAuthenticationFailed(event.reason)))
       );
+    }
+    this.inApp = new NativeInApp(this, options);
+    // The bridge takes strings only.
+    const schemes = Array.isArray(options.linkSchemes) ? options.linkSchemes.filter((s) => typeof s === 'string') : [];
+    if (options.linkSchemes && schemes.length !== options.linkSchemes.length) {
+      this.error("linkSchemes takes a list of schemes, such as ['myapp']: the rest is ignored");
     }
     // The native module sends these only once `setNotificationEvents` turned them on.
     this.subscriptions.push(
@@ -219,32 +253,39 @@ export class NativeBackend implements KiroraBackend {
       emitter.addListener(RECEIVED_EVENT, (data: NotificationData) => this.deliver(this.receivedListeners, data))
     );
     this.configured = queue
-      .run(() => native.configure({
-        clientKey: options.clientKey,
-        apiUrl: options.apiUrl ?? 'https://api.kirora.io',
-        push: !!push,
-        pushAppId: pushOptions?.pushAppId ?? null,
-        requireTrackingConsent: options.requireTrackingConsent ?? false,
-        trackSessions: options.trackSessions ?? true,
-        trackAppLifecycle: options.trackAppLifecycle ?? false,
-        logLevel: options.logLevel ?? 'error',
-        hasTokenProvider: !!fetchUserToken,
-        hasAuthenticationFailedHandler: !!onAuthenticationFailed,
-        smallIcon: pushOptions?.smallIcon ?? null,
-        accentColor: pushOptions?.accentColor ?? null,
-        defaultChannelId: pushOptions?.defaultChannelId ?? null,
-        defaultChannelName: pushOptions?.defaultChannelName ?? null,
-        hasForegroundHandler: !!foreground,
-        hasDeepLinkHandler: !!handleDeepLink,
-        sdkVersion: SDK_VERSION
-      }))
+      .run(() => {
+        const answer = native.configure({
+          clientKey: options.clientKey,
+          apiUrl: options.apiUrl ?? 'https://api.kirora.io',
+          push: !!push,
+          pushAppId: pushOptions?.pushAppId ?? null,
+          requireTrackingConsent: options.requireTrackingConsent ?? false,
+          trackSessions: options.trackSessions ?? true,
+          trackAppLifecycle: options.trackAppLifecycle ?? false,
+          logLevel: options.logLevel ?? 'error',
+          hasTokenProvider: !!fetchUserToken,
+          hasAuthenticationFailedHandler: !!onAuthenticationFailed,
+          smallIcon: pushOptions?.smallIcon ?? null,
+          accentColor: pushOptions?.accentColor ?? null,
+          defaultChannelId: pushOptions?.defaultChannelId ?? null,
+          defaultChannelName: pushOptions?.defaultChannelName ?? null,
+          hasForegroundHandler: !!foreground,
+          hasDeepLinkHandler: !!handleDeepLink,
+          linkSchemes: schemes,
+          ...this.inApp.nativeOptions,
+          sdkVersion: SDK_VERSION
+        });
+        // Made while an earlier client's calls waited: only that client heard it.
+        if (this.freshConsent !== undefined) this.sendTrackingConsent(this.freshConsent);
+        return answer;
+      })
       .then((answer) => {
         // Never assumed when missing: a refusal may be remembered on the device.
         const consent = answer?.trackingConsent;
         if (typeof consent === 'boolean') {
           this.storedConsent = consent;
         } else if (this.beforeSend) {
-          this.error("Setup didn't say whether tracking is allowed: app events skip beforeSend and are dropped until setTrackingConsent()");
+          this.error("Setup didn't say whether tracking is allowed: app events skip beforeSend and aren't stored until setTrackingConsent()");
         }
       })
       .catch((e) => {
@@ -258,7 +299,7 @@ export class NativeBackend implements KiroraBackend {
    * rejects. Not asked once the native SDK stopped waiting: it has acted by then (opened the
    * link, shown the push), and the app's callback would act a second time.
    */
-  private answer<E extends NativeAsk>(
+  private answerAsk<E extends NativeAsk>(
     event: string,
     name: string,
     fallback: boolean,
@@ -295,7 +336,7 @@ export class NativeBackend implements KiroraBackend {
    * client is destroyed, whatever it was given. `invalid` rejects without sending: an argument
    * of the wrong type, which the bridge refuses (a crash on Android's old architecture).
    */
-  private async call<T>(send: () => Promise<T>, whenDestroyed: T, invalid?: string): Promise<T> {
+  async call<T>(send: () => Promise<T>, whenDestroyed: T, invalid?: string): Promise<T> {
     if (this.destroyed) return whenDestroyed;
     if (invalid) throw new KiroraError(invalid);
     const pending = this.queue.run(send);
@@ -316,7 +357,7 @@ export class NativeBackend implements KiroraBackend {
    * `ready` if given. What the native module throws is logged: it never reaches the app, as an
    * exception or an unhandled rejection.
    */
-  private fire(what: string, send: () => unknown, ready?: Promise<unknown>): void {
+  fire(what: string, send: () => unknown, ready?: Promise<unknown>): void {
     // Nothing to wait for: send at once, without a promise (the common case, `track`).
     if (!ready && this.queue.idle) {
       this.safely(what, send, 'failed');
@@ -326,7 +367,7 @@ export class NativeBackend implements KiroraBackend {
   }
 
   /** `call`, logging and answering `fallback` instead of rejecting. */
-  private quietly<T>(what: string, send: () => Promise<T>, fallback: T, invalid?: string): Promise<T> {
+  quietly<T>(what: string, send: () => Promise<T>, fallback: T, invalid?: string): Promise<T> {
     return this.call(send, fallback, invalid).catch((e) => {
       this.error(`${what} failed`, e);
       return fallback;
@@ -347,38 +388,7 @@ export class NativeBackend implements KiroraBackend {
   track(name: string, properties?: Record<string, unknown>): void {
     if (this.destroyed) return;
     const event = this.snapshot(name, properties ?? {});
-    if (!event) return;
-    if (!this.beforeSend) {
-      // The native SDK applies consent itself; no app code sees the event here. A refusal is
-      // also kept here, in case native failed to take it.
-      if (this.freshConsent === false) return;
-      this.fire(`Tracking ${name}`, () => this.send(event));
-      return;
-    }
-    const consent = this.freshConsent ?? this.storedConsent;
-    if (consent === false) return;
-    // beforeSend sees the event only once tracking is known to be allowed: at once, or, while
-    // setup hasn't said (a remembered choice), once it has; never if tracking was refused since.
-    // Calls made after it wait in the queue, so they keep their order. One from a client that is
-    // destroyed meanwhile still goes: the native SDK keeps waiting events for the next client.
-    const refusals = this.queue.refusals;
-    this.fire(`Tracking ${name}`, () => {
-      const allowed = consent ?? this.storedConsent;
-      if (this.setupError) this.error(`${name} not tracked: native setup failed`);
-      else if (allowed === undefined) this.error(`${name} not tracked: unknown whether tracking is allowed`);
-      else if (allowed && this.queue.refusals === refusals) return this.release(event);
-      return undefined;
-    }, consent === undefined ? this.configured : undefined);
-  }
-
-  /** What the native module answers, so a promise it rejects is logged by `fire`. */
-  private release(event: AppEvent): unknown {
-    const kept = this.applyBeforeSend(event);
-    return kept ? this.send(kept) : undefined;
-  }
-
-  private send(event: AppEvent): unknown {
-    return this.native.track(event.name, JSON.stringify(event.properties));
+    if (event) this.sendEvent(event, (propertiesJson, storedPropertiesJson) => this.native.track(name, propertiesJson, storedPropertiesJson));
   }
 
   trackScreenView(name: string): void {
@@ -387,16 +397,44 @@ export class NativeBackend implements KiroraBackend {
       this.error('Screen view not tracked: it needs a name');
       return;
     }
-    if (!this.beforeSend) {
-      if (this.freshConsent === false) return;
-      this.fire('Tracking a screen view', () => this.native.trackScreenView(name));
-      return;
-    }
-    // Through beforeSend like any app event; the native SDK still names it `Screen Viewed`.
-    this.track('Screen Viewed', { name });
+    const event = this.snapshot(SCREEN_VIEWED, { name });
+    if (event) this.sendEvent(event, (_, storedPropertiesJson) => this.native.trackScreenView(name, storedPropertiesJson));
   }
 
-  /** Never queued: a refusal takes effect at once, and blocks the events still waiting. */
+  /**
+   * Works out what may be stored of `event`, then calls `send` with both versions of its properties
+   * (see `NativeKiroraModule.track`). A screen view needs only the stored one: in-app messages match its name.
+   */
+  private sendEvent(event: AppEvent, send: (propertiesJson: string, storedPropertiesJson: string | null) => unknown): void {
+    // Before beforeSend runs, which may change the properties it is given.
+    const propertiesJson = JSON.stringify(event.properties);
+    // Without beforeSend no app code sees the event here, so only a refusal matters: the native SDK
+    // applies a remembered choice itself.
+    const canStoreAtCall = this.freshConsent ?? (this.beforeSend ? this.storedConsent : true);
+    // beforeSend sees the event only once tracking is known to be allowed: at once, or, while
+    // setup hasn't said (a remembered choice), once it has; never if tracking was refused since.
+    // Calls made after it wait in the queue, so they keep their order. One from a client that is
+    // destroyed meanwhile still goes: the native SDK keeps waiting events for the next client.
+    const refusals = this.queue.refusals;
+    this.fire(`Tracking ${event.name}`, () => {
+      const canStore = canStoreAtCall ?? this.storedConsent;
+      let storedPropertiesJson: string | null = null;
+      if (this.setupError) this.error(`${event.name} not tracked: native setup failed`);
+      else if (canStore === undefined) this.error(`${event.name} not tracked: unknown whether tracking is allowed`);
+      else if (canStore && this.queue.refusals === refusals) {
+        const { beforeSend } = this;
+        // beforeSend may sign out or make a new client: this event still belongs to the current one.
+        storedPropertiesJson = beforeSend
+          ? this.queue.holdCallsDuring(() => this.propertiesJsonAfterBeforeSend(beforeSend, event))
+          : propertiesJson;
+        // It may refuse tracking too.
+        if (this.queue.refusals !== refusals) storedPropertiesJson = null;
+      }
+      return send(propertiesJson, storedPropertiesJson);
+    }, canStoreAtCall === undefined ? this.configured : undefined);
+  }
+
+  /** Never queued: a refusal takes effect at once, and keeps the events still waiting from being stored. */
   setTrackingConsent(granted: boolean): void {
     if (this.destroyed) return;
     // Never guessed: iOS's old bridge reads a missing boolean as `false`, a silent refusal.
@@ -404,12 +442,17 @@ export class NativeBackend implements KiroraBackend {
       this.error('setTrackingConsent() takes true or false: the choice is unchanged');
       return;
     }
-    // A refusal holds JavaScript's events back even if native failed to take it; a grant counts
-    // only once native took it (both bridges answer at once: nothing comes back later).
-    const took = this.safely('setTrackingConsent', () => this.native.setTrackingConsent(granted), 'failed');
-    if (!took && granted) return;
+    // After a refusal, app events are sent with nothing to store, even if the native SDK failed to
+    // take it. A grant counts only once it did (both bridges answer at once: nothing comes back later).
+    const accepted = this.sendTrackingConsent(granted);
+    if (!accepted && granted) return;
     this.freshConsent = granted;
     if (!granted) this.queue.refusals++;
+  }
+
+  /** Whether the native SDK took it. */
+  private sendTrackingConsent(granted: boolean): boolean {
+    return this.safely('setTrackingConsent', () => this.native.setTrackingConsent(granted), 'failed');
   }
 
   /** Resolves once Kirora recorded the choice; rejects, as `identify` does, when it didn't. */
@@ -489,50 +532,55 @@ export class NativeBackend implements KiroraBackend {
     return { name, properties: snapshot };
   }
 
-  /** The event as `beforeSend` leaves it; undefined when it drops it or answers wrongly. */
-  private applyBeforeSend({ name, properties: snapshot }: AppEvent): AppEvent | undefined {
+  /** Null when `beforeSend` drops the event or answers wrongly. */
+  private propertiesJsonAfterBeforeSend(beforeSend: NonNullable<KiroraOptions['beforeSend']>, { name, properties }: AppEvent): string | null {
     let answer: unknown;
     this.inBeforeSend = true;
     try {
-      answer = this.beforeSend!({ name, properties: snapshot, context: {} });
+      answer = beforeSend({ name, properties, context: {} });
     } catch {
       this.error(`${name} not tracked: beforeSend threw`);
-      return undefined;
+      return null;
     } finally {
       this.inBeforeSend = false;
     }
-    if (answer === null) return undefined;
+    if (answer === null) return null;
     try {
       if (isThenable(answer)) {
         Promise.resolve(answer).catch(() => undefined);
         this.error(`${name} not tracked: beforeSend must answer at once, not later`);
-        return undefined;
+        return null;
       }
-      const properties = isPlainObject(answer) ? (answer as Partial<BeforeSendEvent>).properties ?? {} : undefined;
-      if (!isPlainObject(properties)) {
+      const keptProperties = isPlainObject(answer) ? (answer as Partial<BeforeSendEvent>).properties ?? {} : undefined;
+      if (!isPlainObject(keptProperties)) {
         this.error(`${name} not tracked: beforeSend must answer an event or null`);
-        return undefined;
+        return null;
       }
-      return { name, properties: jsonSnapshot(properties) as Record<string, unknown> };
+      return JSON.stringify(jsonSnapshot(keptProperties));
     } catch (e) {
       // Only the failure's kind, never the event: a getter's own error could hold app values.
       this.error(e instanceof NotJsonError
         ? `${name} not tracked: beforeSend's answer holds ${e.message}${e.message.startsWith('an object') ? ' (copy and delete rather than `{ key, ...rest }`, which can turn a `__proto__` key into a prototype)' : ''}`
         : `${name} not tracked: reading beforeSend's answer threw`);
-      return undefined;
+      return null;
     }
   }
 
-  /** Hands a notification to the app's listeners; one that throws doesn't stop the others. */
-  private deliver(listeners: Set<(data: NotificationData) => void>, data: NotificationData): void {
-    listeners.forEach((listener) => this.safely('a notification listener', () => listener(data)));
+  /**
+   * Hands `data` to the app's listeners; one that throws doesn't stop the others. One added
+   * meanwhile isn't called, nor one removed.
+   */
+  deliver<T>(listeners: Set<(data: T) => void>, data: T, what = 'a notification listener'): void {
+    for (const listener of [...listeners]) {
+      if (listeners.has(listener)) this.safely(what, () => listener(data));
+    }
   }
 
   /**
    * Runs the app's callback or a native call (`failed`); an error it throws is logged, never
    * thrown on. False when it threw.
    */
-  private safely(what: string, callback: () => unknown, verb: 'threw' | 'failed' = 'threw'): boolean {
+  safely(what: string, callback: () => unknown, verb: 'threw' | 'failed' = 'threw'): boolean {
     try {
       const result = callback();
       // A promise (a TurboModule, a mock) that rejects later is logged too, never left unhandled.
@@ -544,8 +592,15 @@ export class NativeBackend implements KiroraBackend {
     }
   }
 
-  private error(message: string, cause?: unknown): void {
-    if (this.logErrors) console.error(`[Kirora] ${message}`, cause ?? '');
+  /** The app's callback `name`, if it gave one; anything but a function is logged and ignored. */
+  callback<T>(name: string, value: T | null | undefined): T | undefined {
+    if (typeof value === 'function') return value;
+    if (value != null) this.error(`${name} is ignored: it must be a function`);
+    return undefined;
+  }
+
+  error(message: string, cause?: unknown): void {
+    if (this.logErrors) writeError(message, cause);
   }
 
   onNewPushToken(token: string): void {
@@ -565,23 +620,24 @@ export class NativeBackend implements KiroraBackend {
   }
 
   onNotificationClicked(listener: (data: NotificationData) => void): () => void {
-    return this.listen(this.clickListeners, listener);
+    return this.subscribe(this.clickListeners, listener, () => this.syncNotificationEvents());
   }
 
   onNotificationReceived(listener: (data: NotificationData) => void): () => void {
-    return this.listen(this.receivedListeners, listener);
+    return this.subscribe(this.receivedListeners, listener, () => this.syncNotificationEvents());
   }
 
-  private listen(
-    listeners: Set<(data: NotificationData) => void>,
-    listener: (data: NotificationData) => void
-  ): () => void {
+  /**
+   * Adds `listener` as an entry of its own, so one added twice is called twice and removed one at a
+   * time. `sync` tells the native SDK when the first is added and the last removed.
+   */
+  subscribe<T>(listeners: Set<(data: T) => void>, listener: (data: T) => void, sync: () => void): () => void {
     if (this.destroyed) return () => undefined;
-    listeners.add(listener);
-    this.syncNotificationEvents();
+    const entry = (data: T) => listener(data);
+    listeners.add(entry);
+    if (listeners.size === 1) sync();
     return () => {
-      listeners.delete(listener);
-      this.syncNotificationEvents();
+      if (listeners.delete(entry) && listeners.size === 0) sync();
     };
   }
 

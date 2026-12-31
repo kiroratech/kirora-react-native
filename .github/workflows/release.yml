@@ -49,6 +49,9 @@ jobs:
       - if: steps.plan.outputs.publish == 'true'
         name: The bundled kirora-ios matches its tag
         run: scripts/check-bundled-ios.sh
+      - if: steps.plan.outputs.publish == 'true'
+        name: The native Android SDK is on Maven Central
+        run: scripts/check-android-sdk.sh
       # Pack once, then publish that exact file.
       - if: steps.plan.outputs.publish == 'true'
         # npm, unlike pnpm, doesn't create the destination folder.

@@ -2,10 +2,11 @@
 // taps these buttons by accessibilityLabel, waits for each `[e2e] <button>: ok|error` log line,
 // and checks what reached `e2e/fake-kirora.mjs`: keep the labels and the log format.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Kirora, SDK_VERSION, type KiroraOptions } from '@kirora/react-native';
 import { API_URL, CLIENT_KEY, TOKENS } from './src/config';
+import InAppScreen, { Buttons, type Action } from './src/InAppScreen';
 
 type Log = (line: string) => void;
 
@@ -43,6 +44,8 @@ function makeOptions(log: Log, extra: Partial<KiroraOptions> = {}): KiroraOption
       log(`deepLink: ${url}`);
       return url.startsWith('kiroraexample://');
     },
+    linkSchemes: ['kiroraexample'],
+    handleInAppAction: (action) => log(`inAppAction: ${JSON.stringify(action)}`),
     ...extra
   };
 }
@@ -54,6 +57,7 @@ function describeError(e: unknown): string {
 
 export default function App() {
   const [lines, setLines] = useState<string[]>([]);
+  const [inApp, setInApp] = useState(false);
   const [available, setAvailable] = useState<boolean | null>(null);
   const client = useRef<Kirora | null>(null);
   const unsubscribe = useRef<Array<() => void>>([]);
@@ -66,15 +70,17 @@ export default function App() {
   const start = useCallback(
     (extra: Partial<KiroraOptions> = {}, label = 'start') => {
       unsubscribe.current.forEach((u) => u());
-      const k = new Kirora(makeOptions(log, extra));
-      client.current = k;
+      const kirora = new Kirora(makeOptions(log, extra));
+      client.current = kirora;
       unsubscribe.current = [
-        k.onNotificationClicked((d) => log(`clicked: ${JSON.stringify(d)}`)),
-        k.onNotificationReceived((d) => log(`received: ${JSON.stringify(d)}`))
+        kirora.onNotificationClicked((d) => log(`clicked: ${JSON.stringify(d)}`)),
+        kirora.onNotificationReceived((d) => log(`received: ${JSON.stringify(d)}`)),
+        kirora.onInAppEvent((e) => log(`inApp: ${e.type} ${e.messageId}`)),
+        kirora.onInboxChange((i) => log(`inbox: unread=${i.unreadCount} messages=${i.messages.length}`))
       ];
-      setAvailable(k.isAvailable);
-      log(`${label}: ok available=${k.isAvailable}`);
-      return k;
+      setAvailable(kirora.isAvailable);
+      log(`${label}: ok available=${kirora.isAvailable}`);
+      return kirora;
     },
     [log]
   );
@@ -85,11 +91,11 @@ export default function App() {
 
   /** Runs an SDK call and logs `name: ok [result]` or `name: error ...`, for the flows to wait on. */
   const run = useCallback(
-    (name: string, call: (k: Kirora) => unknown) => async () => {
-      const k = client.current;
-      if (!k) return log(`${name}: error no client`);
+    (name: string, call: (kirora: Kirora) => unknown) => async () => {
+      const kirora = client.current;
+      if (!kirora) return log(`${name}: error no client`);
       try {
-        const result = await call(k);
+        const result = await call(kirora);
         log(`${name}: ok${result === undefined ? '' : ` ${JSON.stringify(result)}`}`);
       } catch (e) {
         log(`${name}: error ${describeError(e)}`);
@@ -98,36 +104,60 @@ export default function App() {
     [log]
   );
 
-  const actions: Array<[string, () => unknown]> = [
+  const actions: Action[] = [
     ['start', () => start()],
     ['startConsent', () => start({ requireTrackingConsent: true }, 'startConsent')],
-    ['identifyA', run('identifyA', (k) => k.identify(TOKENS.userA))],
-    ['identifyB', run('identifyB', (k) => k.identify(TOKENS.userB))],
-    ['identifyFetch', run('identifyFetch', (k) => k.identify())],
-    ['identifyRefused', run('identifyRefused', (k) => k.identify(TOKENS.refused))],
+    ['identifyA', run('identifyA', (kirora) => kirora.identify(TOKENS.userA))],
+    ['identifyB', run('identifyB', (kirora) => kirora.identify(TOKENS.userB))],
+    ['identifyFetch', run('identifyFetch', (kirora) => kirora.identify())],
+    ['identifyRefused', run('identifyRefused', (kirora) => kirora.identify(TOKENS.refused))],
     ['sessionRefused', () => { sessionToken = TOKENS.refused; log('sessionRefused: ok'); }],
     ['sessionNone', () => { sessionToken = null; log('sessionNone: ok'); }],
     ['sessionA', () => { sessionToken = TOKENS.userA; log('sessionA: ok'); }],
-    ['logout', run('logout', (k) => k.logout())],
-    ['track', run('track', (k) => k.track('E2E Tapped', { n: 1, ok: true, nested: { list: [1, 'two', null] }, email: 'x@example.com' }))],
-    ['trackProto', run('trackProto', (k) => k.track('E2E Proto', JSON.parse('{"__proto__":{"tier":"gold"},"order_id":"ORD-1042"}')))],
-    ['trackDropped', run('trackDropped', (k) => k.track('E2E Dropped', { secret: true }))],
-    ['trackScreen', run('trackScreen', (k) => k.trackScreenView('E2E Screen'))],
-    ['consentOn', run('consentOn', (k) => k.setTrackingConsent(true))],
-    ['consentOff', run('consentOff', (k) => k.setTrackingConsent(false))],
-    ['pushConsentOn', run('pushConsentOn', (k) => k.setPushConsent(true))],
-    ['pushConsentOff', run('pushConsentOff', (k) => k.setPushConsent(false))],
-    ['requestPermission', run('requestPermission', (k) => k.requestPushPermission())],
-    ['pushStatus', run('pushStatus', (k) => k.getPushStatus())],
-    ['pushEnabledOn', run('pushEnabledOn', (k) => k.setPushEnabled(true))],
-    ['pushEnabledOff', run('pushEnabledOff', (k) => k.setPushEnabled(false))],
-    ['flush', run('flush', (k) => k.flush())],
-    ['state', run('state', (k) => k.getState())],
-    ['destroy', run('destroy', (k) => { k.destroy(); client.current = null; })],
+    ['logout', run('logout', (kirora) => kirora.logout())],
+    ['track', run('track', (kirora) => kirora.track('E2E Tapped', { n: 1, ok: true, nested: { list: [1, 'two', null] }, email: 'x@example.com' }))],
+    ['trackProto', run('trackProto', (kirora) => kirora.track('E2E Proto', JSON.parse('{"__proto__":{"tier":"gold"},"order_id":"ORD-1042"}')))],
+    ['trackDropped', run('trackDropped', (kirora) => kirora.track('E2E Dropped', { secret: true }))],
+    ['trackScreen', run('trackScreen', (kirora) => kirora.trackScreenView('E2E Screen'))],
+    ['consentOn', run('consentOn', (kirora) => kirora.setTrackingConsent(true))],
+    ['consentOff', run('consentOff', (kirora) => kirora.setTrackingConsent(false))],
+    ['pushConsentOn', run('pushConsentOn', (kirora) => kirora.setPushConsent(true))],
+    ['pushConsentOff', run('pushConsentOff', (kirora) => kirora.setPushConsent(false))],
+    ['requestPermission', run('requestPermission', (kirora) => kirora.requestPushPermission())],
+    ['pushStatus', run('pushStatus', (kirora) => kirora.getPushStatus())],
+    ['pushEnabledOn', run('pushEnabledOn', (kirora) => kirora.setPushEnabled(true))],
+    ['pushEnabledOff', run('pushEnabledOff', (kirora) => kirora.setPushEnabled(false))],
+    ['flush', run('flush', (kirora) => kirora.flush())],
+    ['state', run('state', (kirora) => kirora.getState())],
+    ['destroy', run('destroy', (kirora) => { kirora.destroy(); client.current = null; })],
     // A refusal followed at once by a replacement client must still reach native.
-    ['replaceAfterRefusal', run('replaceAfterRefusal', (k) => { k.setTrackingConsent(false); start({}, 'replaced'); })],
+    ['replaceAfterRefusal', run('replaceAfterRefusal', (kirora) => { kirora.setTrackingConsent(false); start({}, 'replaced'); })],
+    ['inAppScreen', () => { setInApp(true); log('inAppScreen: ok'); }],
     ['clearLog', () => setLines([])]
   ];
+
+  const inAppActions: Action[] = [
+    ['back', () => { setInApp(false); log('back: ok'); }],
+    ['pauseInApp', run('pauseInApp', (kirora) => kirora.pauseInApp())],
+    ['resumeInApp', run('resumeInApp', (kirora) => kirora.resumeInApp())],
+    ['showMessage', run('showMessage', (kirora) => kirora.showMessage('campaign-1'))],
+    ['openInbox', run('openInbox', (kirora) => kirora.openInbox())],
+    ['closeInbox', run('closeInbox', (kirora) => kirora.closeInbox())],
+    ['inboxMessages', run('inboxMessages', (kirora) => kirora.getInboxMessages())],
+    ['inboxRead', run('inboxRead', async (kirora) => kirora.markInboxMessageRead((await kirora.getInboxMessages())[0].messageId, true))],
+    ['inboxDelete', run('inboxDelete', async (kirora) => kirora.deleteInboxMessage((await kirora.getInboxMessages())[0].messageId))],
+    ['inboxDark', run('inboxDark', (kirora) => kirora.setInboxTheme({ mode: 'dark', colors: { accent: '#ff5500' }, baseFontSize: 18 }))]
+  ];
+
+  if (inApp) {
+    return (
+      <SafeAreaProvider>
+        <SafeAreaView style={styles.root}>
+          <InAppScreen log={log} actions={inAppActions} />
+        </SafeAreaView>
+      </SafeAreaProvider>
+    );
+  }
 
   return (
     <SafeAreaProvider>
@@ -135,13 +165,7 @@ export default function App() {
         <Text testID="available" style={styles.header}>
           available: {available === null ? 'not started' : String(available)}
         </Text>
-        <View style={styles.buttons}>
-          {actions.map(([id, action]) => (
-            <Pressable key={id} testID={id} accessibilityLabel={id} onPress={() => void action()} style={styles.button}>
-              <Text style={styles.buttonText}>{id}</Text>
-            </Pressable>
-          ))}
-        </View>
+        <Buttons actions={actions} />
         <Text testID="lastLine" style={styles.last} numberOfLines={3}>
           {lines[lines.length - 1] ?? ''}
         </Text>
@@ -158,9 +182,6 @@ export default function App() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#fff', padding: 8 },
   header: { fontWeight: '600', marginBottom: 6, color: '#111' },
-  buttons: { flexDirection: 'row', flexWrap: 'wrap', gap: 4 },
-  button: { backgroundColor: '#1f4bd8', paddingHorizontal: 8, paddingVertical: 6, borderRadius: 4 },
-  buttonText: { color: '#fff', fontSize: 11 },
   last: { marginVertical: 6, fontWeight: '600', color: '#111' },
   log: { flex: 1, borderTopWidth: 1, borderColor: '#ddd' },
   line: { fontSize: 11, fontFamily: 'monospace', color: '#333' }

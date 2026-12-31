@@ -7,11 +7,13 @@ export class NotJsonError extends Error {}
  * or lose (a function, `NaN`, a `Map`, a circular reference…) rather than send something
  * other than what the app tracked. An object member that is `undefined` is left out, and
  * an object with `toJSON()` (a `Date`) is copied as what that answers, as `JSON.stringify` does.
+ * Half an emoji, left by cutting a string, becomes `\uFFFD`: iOS can't read JSON that holds one.
  */
 export function jsonSnapshot(value: unknown): unknown {
   const ancestors = new Set<object>();
   const copy = (item: unknown): unknown => {
-    if (item === null || typeof item === 'string' || typeof item === 'boolean') return item;
+    if (typeof item === 'string') return wellFormed(item);
+    if (item === null || typeof item === 'boolean') return item;
     if (typeof item === 'number') {
       if (Number.isFinite(item)) return item;
       throw new NotJsonError('a number JSON has no form for');
@@ -28,8 +30,9 @@ export function jsonSnapshot(value: unknown): unknown {
         return copy((toJSON as () => unknown).call(item));
       }
       const copied: Record<string, unknown> = {};
-      for (const [key, member] of Object.entries(item)) {
+      for (const [name, member] of Object.entries(item)) {
         if (member === undefined) continue;
+        const key = wellFormed(name);
         // Assigning `__proto__` would set the copy's prototype instead of adding the member.
         if (key === '__proto__') {
           Object.defineProperty(copied, key, { value: copy(member), enumerable: true, writable: true, configurable: true });
@@ -44,6 +47,10 @@ export function jsonSnapshot(value: unknown): unknown {
   };
   return copy(value);
 }
+
+/** `text` with each surrogate that has no pair replaced (`toWellFormed`, which Hermes lacks). */
+const wellFormed = (text: string): string =>
+  text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (match) => (match.length === 2 ? match : '\uFFFD'));
 
 /** Whether `value` is a promise or another thenable. */
 export function isThenable(value: unknown): value is PromiseLike<unknown> {

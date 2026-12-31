@@ -4,6 +4,7 @@
 // what reached `e2e/fake-kirora.mjs`. Usage, from `e2e-app/`: node e2e/android.mjs [scenario...]
 // With several devices attached, pick one with ANDROID_SERIAL (e.g. emulator-5554).
 import { execFileSync, spawn } from 'node:child_process';
+import { dismiss, goTo, inboxEntry, inline, modal, step, tooltip } from './messages.mjs';
 
 const ADB = `${process.env.ANDROID_HOME ?? `${process.env.HOME}/Library/Android/sdk`}/platform-tools/adb`;
 const SERIAL = process.env.ANDROID_SERIAL ? ['-s', process.env.ANDROID_SERIAL] : [];
@@ -107,7 +108,200 @@ async function settledButtons() {
   throw new Error('the app\'s buttons never settled');
 }
 
+// ---- In-app messages, which the native SDK draws: read from the screen, not the app's log.
+
+/** Where the text or label starting with `label` is on screen, or null. */
+function onScreen(label) {
+  const xml = adb('exec-out', 'uiautomator', 'dump', '/dev/tty');
+  for (const node of xml.matchAll(/<node [^>]*>/g)) {
+    const named = [...node[0].matchAll(/ (?:text|content-desc)="([^"]*)"/g)].some((m) => m[1].startsWith(label));
+    const at = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node[0]);
+    if (named && at) return { left: +at[1], top: +at[2], right: +at[3], bottom: +at[4] };
+  }
+  return null;
+}
+
+/** Waits until `label` is on screen, or with `gone`, until it isn't. */
+async function waitForScreen(label, { gone = false, timeout = 10_000 } = {}) {
+  const until = Date.now() + timeout;
+  for (;;) {
+    const at = onScreen(label);
+    if (gone ? !at : at) return at;
+    if (Date.now() > until) throw new Error(`"${label}" ${gone ? 'still' : 'not'} on screen after ${timeout} ms`);
+    await sleep(200);
+  }
+}
+
+/** Taps something the native SDK drew. */
+async function tapDrawn(label) {
+  const at = await waitForScreen(label);
+  adb('shell', 'input', 'tap', String((at.left + at.right) >> 1), String((at.top + at.bottom) >> 1));
+}
+
+const deliver = (message) => api('/__test/deliver', message);
+const heard = (type, id, timeout = 10_000) => waitForLine((l) => l === `inApp: ${type} ${id}`, timeout);
+const notShown = async (id, ms = 2500) => {
+  await sleep(ms);
+  check(!lines.includes(`inApp: shown ${id}`), `${id} not shown yet`, lines.slice(-5));
+};
+
+/** Signed in, on the in-app screen, with the stream open. */
+async function inAppScreen() {
+  await taps('start', 'identifyA', 'inAppScreen');
+  // Its log line comes just before the screen itself.
+  for (let i = 0; !buttons.feed; i++) {
+    check(i < 20, 'the in-app screen opened', i);
+    await sleep(200);
+    findButtons();
+  }
+  for (let i = 0; (await api('/__test/requests?path=/in-app/connect')).length === 0; i++) {
+    check(i < 50, 'the in-app stream opened', i);
+    await sleep(200);
+  }
+}
+
 const scenarios = {
+  async inAppTooltips() {
+    await inAppScreen();
+    // Each element comes on screen with no scrolling, which Android wouldn't tell the SDK about.
+    await deliver(tooltip('tip-moved', 'moved'));
+    await notShown('tip-moved');
+    await tap('bringIn');
+    await heard('shown', 'tip-moved');
+    await tapDrawn('Got it');
+    await heard('dismissed', 'tip-moved');
+    await deliver(tooltip('tip-late', 'late'));
+    await notShown('tip-late');
+    await tap('mountLate');
+    await heard('shown', 'tip-late');
+    await tapDrawn('Got it');
+    await heard('dismissed', 'tip-late');
+  },
+
+  async inAppTourScrolls() {
+    await inAppScreen();
+    await tap('bringIn');
+    await deliver(tooltip('tour', 'fixed', [
+      step('one', 'Tour step one', 'Next', goTo('two')),
+      step('two', 'Tour step two', 'Done', dismiss, { target: { elementId: 'far_down', position: 'auto' } })
+    ]));
+    await heard('shown', 'tour');
+    check(!onScreen('far_down'), 'the next element starts out of view', onScreen('far_down'));
+    await tapDrawn('Next');
+    await waitForScreen('Tour step two');
+    check(onScreen('far_down'), 'scrolled to the next element', null);
+    await tapDrawn('Done');
+    await heard('dismissed', 'tour');
+  },
+
+  async inAppPlacementHeight() {
+    await inAppScreen();
+    const empty = await waitForScreen('below the placement');
+    await deliver(inline('inline', 'home_top', [
+      step('one', 'Short step', 'More', goTo('two')),
+      step('two', 'A longer step. '.repeat(30), 'Close', dismiss)
+    ]));
+    await heard('shown', 'inline');
+    const short = await waitForScreen('below the placement');
+    check(short.top > empty.top, 'the page makes room for the message', { empty, short });
+    await tapDrawn('More');
+    await waitForScreen('A longer step.');
+    await sleep(500);
+    const long = await waitForScreen('below the placement');
+    check(long.top > short.top, 'more room for a taller step', { short, long });
+    check(onScreen('Close').bottom <= long.top, 'the message is shown whole', { close: onScreen('Close'), long });
+    await tapDrawn('Close');
+    await heard('dismissed', 'inline');
+    await sleep(500);
+    const after = await waitForScreen('below the placement');
+    check(after.top === empty.top, 'no room left behind', { empty, after });
+  },
+
+  async inAppPlacementInModal() {
+    await inAppScreen();
+    await deliver(inline('in-modal', 'in_modal', [step('one', 'Inline in a Modal', 'Close', dismiss)]));
+    await notShown('in-modal', 1500);
+    await tap('openModal');
+    await heard('shown', 'in-modal');
+    await waitForScreen('Inline in a Modal');
+  },
+
+  async inAppInFlatList() {
+    await inAppScreen();
+    await tap('feed');
+    buttons = {};
+    await deliver(inline('in-feed', 'feed_top', [step('one', 'Inline in a list', 'Close', dismiss)]));
+    await heard('shown', 'in-feed');
+    await deliver(tooltip('tip-row', 'feed_row'));
+    await notShown('tip-row', 1500);
+    // The placement's row goes, and the tooltip's comes.
+    await tap('feedDown');
+    await heard('shown', 'tip-row');
+    check(!onScreen('Inline in a list'), 'the inline message went with its row', null);
+    await tapDrawn('Got it');
+    await heard('dismissed', 'tip-row');
+    await tap('feedUp');
+    await waitForScreen('Inline in a list');
+  },
+
+  async inAppActionsAndLinks() {
+    await inAppScreen();
+    await deliver(modal('actions', [step('one', 'Need help?', 'Chat', [
+      { type: 'performAction', action: 'openChat', value: 'billing' },
+      { type: 'openUrl', url: 'kiroraexample://chat' },
+      { type: 'dismiss' }
+    ])]));
+    await heard('shown', 'actions');
+    await tapDrawn('Chat');
+    const action = await waitForLine((l) => l.startsWith('inAppAction: '), 5000);
+    check(action.includes('"action":"openChat"') && action.includes('"value":"billing"'), 'the action reached the app', action);
+    await waitForLine((l) => l === 'deepLink: kiroraexample://chat', 5000);
+    // A button that does more than close the message counts as a click, not as dismissed.
+    await heard('clicked', 'actions');
+    await waitForScreen('Need help?', { gone: true });
+  },
+
+  async inAppPauseAndShowMessage() {
+    await inAppScreen();
+    await tap('pauseInApp');
+    await deliver(modal('paused', [step('one', 'After the pause', 'OK', dismiss)]));
+    await notShown('paused');
+    await tap('resumeInApp');
+    await heard('shown', 'paused');
+    await tapDrawn('OK');
+    await heard('dismissed', 'paused');
+    // The fake API has no such campaign.
+    const refused = await tap('showMessage', { expect: 'error' });
+    check(/KiroraApiError/.test(refused), "Kirora's refusal rejects", refused);
+  },
+
+  async inbox() {
+    await inAppScreen();
+    await api('/__test/inbox', inboxEntry('inbox-1', 'First message'));
+    await waitForLine((l) => l === 'inbox: unread=1 messages=1', 10_000);
+    const messages = await tap('inboxMessages');
+    check(messages.includes('"sentAt":"2026-12-01T09:30:00.000Z"') && messages.includes('"title":"First message"'), 'the messages reach the app', messages);
+    // Kirora's own button opens its panel.
+    await tapDrawn('Inbox');
+    await waitForScreen('First message');
+    adb('shell', 'input', 'keyevent', 'KEYCODE_BACK');
+    await waitForScreen('First message', { gone: true });
+    // The list in the app's own screen, restyled.
+    await tap('inboxDark');
+    await tap('inboxList');
+    await waitForScreen('First message');
+    await tap('inboxRead');
+    await waitForLine((l) => l === 'inbox: unread=0 messages=1', 5000);
+    const [read] = await api('/__test/requests?path=/inbox/inbox-1/read');
+    check(read?.body.read === true, 'Kirora was told', read);
+    // Opening it asks the app about its link.
+    await tapDrawn('First message');
+    await waitForLine((l) => l === 'deepLink: kiroraexample://inbox', 5000);
+    await tap('inboxDelete');
+    await waitForLine((l) => l === 'inbox: unread=0 messages=0', 5000);
+    await waitForScreen('First message', { gone: true });
+  },
+
   async setupAndHeaders() {
     await tap('start', { expect: 'ok available=true' });
     await tap('identifyA');

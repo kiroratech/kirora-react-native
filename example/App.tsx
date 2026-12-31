@@ -11,7 +11,15 @@ import {
   useColorScheme,
 } from 'react-native';
 import {SafeAreaProvider, useSafeAreaInsets} from 'react-native-safe-area-context';
-import {Kirora, SDK_VERSION, type KiroraState, type PushStatus} from '@kirora/react-native';
+import {
+  Kirora,
+  KiroraElement,
+  KiroraInboxButton,
+  KiroraPlacement,
+  SDK_VERSION,
+  type KiroraState,
+  type PushStatus,
+} from '@kirora/react-native';
 import {CONFIG} from './src/config';
 
 // One client for the whole app, created at startup, outside any component.
@@ -23,6 +31,8 @@ const kirora = new Kirora({
   push: CONFIG.pushEnabled ? {pushAppId: CONFIG.pushAppId || undefined} : false,
   // Called when the SDK needs a (fresh) user token. Your backend signs it.
   fetchUserToken: async () => CONFIG.userToken || null,
+  // Called when a message's button runs an action of this app's own.
+  handleInAppAction: ({action, value}) => console.log(`In-app action: ${action} ${value ?? ''}`),
 });
 
 const LIGHT = {bg: '#F2F2F7', card: '#FFFFFF', text: '#111111', muted: '#6B6B73', tint: '#3550D6', line: '#E3E3E8'};
@@ -30,18 +40,22 @@ const DARK = {bg: '#000000', card: '#1C1C1E', text: '#FFFFFF', muted: '#98989F',
 type Colors = typeof LIGHT;
 
 function Root() {
-  const c = useColorScheme() === 'dark' ? DARK : LIGHT;
-  const s = useMemo(() => styles(c), [c]);
+  const colors = useColorScheme() === 'dark' ? DARK : LIGHT;
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
 
   const [state, setState] = useState<KiroraState | null>(null);
-  const [push, setPush] = useState<PushStatus | null>(null);
+  const [pushStatus, setPushStatus] = useState<PushStatus | null>(null);
   const [message, setMessage] = useState('Ready.');
   const [lastPush, setLastPush] = useState<{event: 'Received' | 'Tapped'; data: Record<string, string>} | null>(null);
 
+  const [unread, setUnread] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [lastInApp, setLastInApp] = useState('none');
+
   const refresh = useCallback(async () => {
     setState(await kirora.getState());
-    setPush(await kirora.getPushStatus());
+    setPushStatus(await kirora.getPushStatus());
   }, []);
 
   useEffect(() => {
@@ -49,8 +63,12 @@ function Root() {
     const timer = setInterval(refresh, 2000);
     const offReceived = kirora.onNotificationReceived(data => setLastPush({event: 'Received', data}));
     const offClicked = kirora.onNotificationClicked(data => setLastPush({event: 'Tapped', data}));
+    const offInbox = kirora.onInboxChange(inbox => setUnread(inbox.unreadCount));
+    const offInApp = kirora.onInAppEvent(event => setLastInApp(event.type));
     return () => {
       clearInterval(timer);
+      offInbox();
+      offInApp();
       offReceived();
       offClicked();
     };
@@ -70,38 +88,63 @@ function Root() {
 
   return (
     <ScrollView
-      style={{backgroundColor: c.bg}}
+      style={{backgroundColor: colors.bg}}
       contentContainerStyle={{paddingTop: insets.top + 16, paddingBottom: insets.bottom + 32, paddingHorizontal: 16, gap: 24}}>
-      <View style={{gap: 4}}>
-        <Text style={s.title}>Kirora</Text>
-        <Text style={s.muted}>
-          React Native SDK {SDK_VERSION} · {CONFIG.apiUrl.replace(/^https?:\/\//, '')}
-        </Text>
+      <View style={{flexDirection: 'row', alignItems: 'center'}}>
+        <View style={{gap: 4, flex: 1}}>
+          <Text style={styles.title}>Kirora</Text>
+          <Text style={styles.muted}>
+            React Native SDK {SDK_VERSION} · {CONFIG.apiUrl.replace(/^https?:\/\//, '')}
+          </Text>
+        </View>
+        <KiroraInboxButton />
       </View>
 
-      <Section title="Account" c={c}>
-        <Row label="Status" value={signedIn ? 'Signed in' : 'Signed out'} c={c} />
+      {/* An inline message sent to `home_top` shows here. With none, it takes no room. */}
+      <KiroraPlacement placementId="home_top" />
+
+      <Section title="Account" colors={colors}>
+        <Row label="Status" value={signedIn ? 'Signed in' : 'Signed out'} colors={colors} />
         {signedIn ? (
-          <Action label="Sign out" destructive onPress={() => run('Sign out', () => kirora.logout())} c={c} />
+          <Action label="Sign out" destructive onPress={() => run('Sign out', () => kirora.logout())} colors={colors} />
         ) : (
-          <Action label="Sign in" onPress={() => run('Sign in', () => kirora.identify(CONFIG.userToken))} c={c} />
+          <Action label="Sign in" onPress={() => run('Sign in', () => kirora.identify(CONFIG.userToken))} colors={colors} />
         )}
       </Section>
 
-      <Section title="Events" c={c}>
-        <Action
-          label="Track event"
-          onPress={() => run('Track event', () => kirora.track('Button Tapped', {screen: 'Home'}))}
-          c={c}
-        />
-        <Action label="Track screen view" onPress={() => run('Screen view', () => kirora.trackScreenView('Home'))} c={c} />
-        <Action label="Send queued events now" onPress={() => run('Flush', () => kirora.flush())} c={c} />
-        <Row label="Queued" value={String(state?.queuedEventCount ?? 0)} c={c} />
+      <Section title="Events" colors={colors}>
+        {/* A tooltip sent to `track_event` points here. */}
+        <KiroraElement elementId="track_event">
+          <Action
+            label="Track event"
+            onPress={() => run('Track event', () => kirora.track('Button Tapped', {screen: 'Home'}))}
+            colors={colors}
+          />
+        </KiroraElement>
+        <Action label="Track screen view" onPress={() => run('Screen view', () => kirora.trackScreenView('Home'))} colors={colors} />
+        <Action label="Send queued events now" onPress={() => run('Flush', () => kirora.flush())} colors={colors} />
+        <Row label="Queued" value={String(state?.queuedEventCount ?? 0)} colors={colors} />
       </Section>
 
-      <Section title="Consent" c={c}>
-        <View style={s.row}>
-          <Text style={s.label}>Track behaviour</Text>
+      <Section title="In-app messages" colors={colors}>
+        <View style={styles.row}>
+          <Text style={styles.label}>Pause messages</Text>
+          <Switch
+            value={paused}
+            onValueChange={on => {
+              setPaused(on);
+              run('Pause messages', () => (on ? kirora.pauseInApp() : kirora.resumeInApp()));
+            }}
+          />
+        </View>
+        <Row label="Last message event" value={lastInApp} colors={colors} />
+        <Row label="Unread in the inbox" value={String(unread)} colors={colors} />
+        <Action label="Open the inbox" onPress={() => run('Open the inbox', () => kirora.openInbox())} colors={colors} />
+      </Section>
+
+      <Section title="Consent" colors={colors}>
+        <View style={styles.row}>
+          <Text style={styles.label}>Track behaviour</Text>
           <Switch
             value={!!state?.trackingConsent}
             onValueChange={on => run('Tracking consent', () => kirora.setTrackingConsent(on))}
@@ -109,12 +152,12 @@ function Root() {
         </View>
       </Section>
 
-      <Section title="Push" c={c}>
-        <Row label="Status" value={push ?? '…'} c={c} />
-        <Row label="Token" value={state?.pushToken ?? 'none'} c={c} />
-        <Action label="Ask for permission" onPress={() => run('Permission', () => kirora.requestPushPermission())} c={c} />
-        <View style={s.row}>
-          <Text style={s.label}>Marketing messages</Text>
+      <Section title="Push" colors={colors}>
+        <Row label="Status" value={pushStatus ?? '…'} colors={colors} />
+        <Row label="Token" value={state?.pushToken ?? 'none'} colors={colors} />
+        <Action label="Ask for permission" onPress={() => run('Permission', () => kirora.requestPushPermission())} colors={colors} />
+        <View style={styles.row}>
+          <Text style={styles.label}>Marketing messages</Text>
           <Switch
             value={!!state?.pushConsent}
             disabled={!signedIn}
@@ -122,66 +165,66 @@ function Root() {
           />
         </View>
         {lastPush ? (
-          <View style={s.block}>
-            <Text style={s.label}>Last notification ({lastPush.event.toLowerCase()})</Text>
-            <Text style={s.json} selectable>
+          <View style={styles.block}>
+            <Text style={styles.label}>Last notification ({lastPush.event.toLowerCase()})</Text>
+            <Text style={styles.json} selectable>
               {JSON.stringify(lastPush.data, null, 2)}
             </Text>
           </View>
         ) : null}
-        {!CONFIG.pushEnabled ? <Text style={s.note}>Push is off in this build. See README.</Text> : null}
+        {!CONFIG.pushEnabled ? <Text style={styles.note}>Push is off in this build. See README.</Text> : null}
       </Section>
 
-      <Section title="Device" c={c}>
-        <Row label="Device ID" value={state?.deviceId ?? '—'} c={c} />
-        <Row label="Session ID" value={state?.sessionId ?? '—'} c={c} />
+      <Section title="Device" colors={colors}>
+        <Row label="Device ID" value={state?.deviceId ?? '—'} colors={colors} />
+        <Row label="Session ID" value={state?.sessionId ?? '—'} colors={colors} />
       </Section>
 
-      <Text style={s.muted}>{message}</Text>
+      <Text style={styles.muted}>{message}</Text>
     </ScrollView>
   );
 }
 
-function Section({title, children, c}: {title: string; children: React.ReactNode; c: Colors}) {
-  const s = styles(c);
+function Section({title, children, colors}: {title: string; children: React.ReactNode; colors: Colors}) {
+  const styles = createStyles(colors);
   return (
     <View style={{gap: 8}}>
-      <Text style={s.sectionTitle}>{title}</Text>
-      <View style={s.card}>{children}</View>
+      <Text style={styles.sectionTitle}>{title}</Text>
+      <View style={styles.card}>{children}</View>
     </View>
   );
 }
 
-function Row({label, value, c}: {label: string; value: string; c: Colors}) {
-  const s = styles(c);
+function Row({label, value, colors}: {label: string; value: string; colors: Colors}) {
+  const styles = createStyles(colors);
   return (
-    <View style={s.row}>
-      <Text style={s.label}>{label}</Text>
-      <Text style={s.value} numberOfLines={1} ellipsizeMode="middle">
+    <View style={styles.row}>
+      <Text style={styles.label}>{label}</Text>
+      <Text style={styles.value} numberOfLines={1} ellipsizeMode="middle">
         {value}
       </Text>
     </View>
   );
 }
 
-function Action({label, onPress, c, destructive}: {label: string; onPress: () => void; c: Colors; destructive?: boolean}) {
-  const s = styles(c);
+function Action({label, onPress, colors, destructive}: {label: string; onPress: () => void; colors: Colors; destructive?: boolean}) {
+  const styles = createStyles(colors);
   return (
-    <Pressable onPress={onPress} style={({pressed}) => [s.row, pressed && {opacity: 0.5}]} accessibilityRole="button">
-      <Text style={[s.label, {color: destructive ? '#D93636' : c.tint, fontWeight: '600'}]}>{label}</Text>
+    <Pressable onPress={onPress} style={({pressed}) => [styles.row, pressed && {opacity: 0.5}]} accessibilityRole="button">
+      <Text style={[styles.label, {color: destructive ? '#D93636' : colors.tint, fontWeight: '600'}]}>{label}</Text>
     </Pressable>
   );
 }
 
-const styles = (c: Colors) =>
+const createStyles = (colors: Colors) =>
   StyleSheet.create({
-    title: {fontSize: 32, fontWeight: '700', color: c.text},
-    muted: {fontSize: 13, color: c.muted},
-    note: {fontSize: 13, color: c.muted, padding: 14},
+    title: {fontSize: 32, fontWeight: '700', color: colors.text},
+    muted: {fontSize: 13, color: colors.muted},
+    note: {fontSize: 13, color: colors.muted, padding: 14},
     block: {padding: 14, gap: 8},
-    json: {fontSize: 12, color: c.muted, fontFamily: Platform.select({ios: 'Menlo', default: 'monospace'})},
-    sectionTitle: {fontSize: 13, fontWeight: '600', color: c.muted, textTransform: 'uppercase', marginLeft: 4},
-    card: {backgroundColor: c.card, borderRadius: 12, overflow: 'hidden'},
+    json: {fontSize: 12, color: colors.muted, fontFamily: Platform.select({ios: 'Menlo', default: 'monospace'})},
+    sectionTitle: {fontSize: 13, fontWeight: '600', color: colors.muted, textTransform: 'uppercase', marginLeft: 4},
+    card: {backgroundColor: colors.card, borderRadius: 12, overflow: 'hidden'},
     row: {
       minHeight: 48,
       paddingHorizontal: 14,
@@ -191,10 +234,10 @@ const styles = (c: Colors) =>
       justifyContent: 'space-between',
       gap: 16,
       borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: c.line,
+      borderBottomColor: colors.line,
     },
-    label: {fontSize: 16, color: c.text},
-    value: {fontSize: 16, color: c.muted, flexShrink: 1},
+    label: {fontSize: 16, color: colors.text},
+    value: {fontSize: 16, color: colors.muted, flexShrink: 1},
   });
 
 export default function App() {
