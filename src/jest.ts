@@ -50,6 +50,7 @@ export class Kirora {
   openInbox = jest.fn(() => undefined);
   closeInbox = jest.fn(() => undefined);
   setColorScheme = jest.fn((_scheme: KiroraColorScheme) => undefined);
+  setLanguage = jest.fn((_language?: string | null) => undefined);
   setInboxTheme = jest.fn((_theme?: KiroraInboxTheme | null) => undefined);
   getInboxMessages = jest.fn(async (): Promise<KiroraInboxMessage[]> => []);
   fetchNextInboxPage = jest.fn(async () => undefined);

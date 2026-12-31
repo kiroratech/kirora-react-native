@@ -172,16 +172,16 @@ export interface KiroraOptions {
   /** Default `https://api.kirora.io`. */
   apiUrl?: string;
   /**
-   * Redacts or drops an event the app tracks (`track`, `trackScreenView`) before it reaches the
-   * native SDK, with a copy of its name and properties (`context` is empty). Return the event
+   * Redacts or drops an event the app tracks (`track`, `trackScreenView`) before it is stored or
+   * sent, with a copy of its name and properties (`context` is empty). Return the event
    * with fields changed or removed, or `null` to drop it. It must answer at once: an error, a
    * promise or values JSON can't hold drop the event. The native SDK's automatic events
    * (`Session Started`, lifecycle events) carry no app values and don't pass through it.
-   * Never called while tracking consent is refused: those events are dropped before it.
+   * Never called while tracking consent is refused: those events are never stored.
    * Until the native SDK has answered whether a remembered choice allows tracking (just after
    * start), the app's events wait for that answer before it runs.
-   * In-app messages see an event as you return it, and never one you drop. Keep `Screen Viewed`
-   * with only its `name`, or messages for a screen don't know which one is showing.
+   * An in-app message that waits for an event sees it as your app tracked it, on the device, even if
+   * you change or drop it here.
    */
   beforeSend?: (event: BeforeSendEvent) => BeforeSendEvent | null;
   /**
@@ -207,6 +207,12 @@ export interface KiroraOptions {
    * later with `setColorScheme()`. Default `system`.
    */
   colorScheme?: KiroraColorScheme;
+  /**
+   * The language your app is shown in, as a tag such as `fr` or `pt-BR`, for the inbox's own words,
+   * such as "Mark all as read". Set it if your app translates in JavaScript. Default: the languages
+   * your native app declares. Change it later with `setLanguage()`.
+   */
+  language?: string;
   /** Restyles Kirora's inbox button, panel and list. Change it later with `setInboxTheme()`. */
   inboxTheme?: KiroraInboxTheme;
   /**

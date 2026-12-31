@@ -130,6 +130,7 @@ class KiroraSdkModule(
                     handleInAppAction = if (options.flag("hasInAppActionHandler")) inAppBridge::sendAction else null,
                     linkSchemes = options.stringSet("linkSchemes"),
                     colorScheme = colorScheme(options.stringOrNull("colorScheme")) ?: KiroraColorScheme.SYSTEM,
+                    language = options.stringOrNull("language"),
                     inboxTheme = options.mapOrNull("inboxTheme")?.toInboxTheme()
                 )
             )
@@ -156,22 +157,27 @@ class KiroraSdkModule(
         promise.resolve(null)
     }
 
+    /**
+     * In-app messages match [propertiesJson], the event as the app recorded it. Only
+     * [storedPropertiesJson], as `beforeSend` left it, is stored and sent; if null, nothing is.
+     */
     @ReactMethod
-    fun track(name: String, propertiesJson: String) {
-        val kirora = kirora ?: return
-        val properties = try {
-            JSONObject(propertiesJson).toMap()
-        } catch (e: Exception) {
-            // Only the kind: a parser's message can quote the properties.
-            logError("$name is tracked without its properties: they can't be read (${e.javaClass.simpleName})")
-            null
-        }
-        kirora.track(name, properties)
+    fun track(name: String, propertiesJson: String, storedPropertiesJson: String?) {
+        kirora?.track(name, eventProperties(propertiesJson, name), storedPropertiesJson?.let { eventProperties(it, name) })
     }
 
     @ReactMethod
-    fun trackScreenView(name: String) {
-        kirora?.trackScreenView(name)
+    fun trackScreenView(name: String, storedPropertiesJson: String?) {
+        kirora?.trackScreenView(name, storedPropertiesJson?.let { eventProperties(it, name) })
+    }
+
+    /** A JSON object from JavaScript; empty, and logged, when it can't be read. */
+    private fun eventProperties(json: String, name: String): Map<String, Any?> = try {
+        JSONObject(json).toMap()
+    } catch (e: Exception) {
+        // Only the kind: a parser's message can quote the properties.
+        logError("$name is tracked without its properties: they can't be read (${e.javaClass.simpleName})")
+        emptyMap()
     }
 
     @ReactMethod
@@ -326,6 +332,12 @@ class KiroraSdkModule(
     @ReactMethod
     fun setColorScheme(scheme: String) {
         colorScheme(scheme)?.let { kirora?.setColorScheme(it) }
+    }
+
+    /** Null goes back to the languages the app declares. */
+    @ReactMethod
+    fun setLanguage(language: String?) {
+        kirora?.setLanguage(language)
     }
 
     /** Null goes back to the workspace's look. */

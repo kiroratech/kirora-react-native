@@ -2,6 +2,7 @@ import { EMPTY_STATE } from '../backend';
 import { Kirora } from '../Kirora';
 import { KiroraApiError, KiroraError, UserTokenError } from '../errors';
 import type { NativeKiroraModule, NativeOptions } from '../NativeBackend';
+import type { BeforeSendEvent } from '../types';
 import { SDK_VERSION } from '../version';
 
 class FakeNative implements NativeKiroraModule {
@@ -23,11 +24,11 @@ class FakeNative implements NativeKiroraModule {
   async logout() {
     this.calls.push(['logout']);
   }
-  track(name: string, json: string | null) {
-    this.calls.push(['track', name, json]);
+  track(name: string, json: string, storedJson: string | null) {
+    this.calls.push(['track', name, json, storedJson]);
   }
-  trackScreenView(name: string) {
-    this.calls.push(['trackScreenView', name]);
+  trackScreenView(name: string, storedJson: string | null) {
+    this.calls.push(['trackScreenView', name, storedJson]);
   }
   setTrackingConsent(g: boolean) {
     this.calls.push(['setTrackingConsent', g]);
@@ -101,6 +102,9 @@ class FakeNative implements NativeKiroraModule {
   setColorScheme(scheme: string) {
     this.calls.push(['setColorScheme', scheme]);
   }
+  setLanguage(language: string | null) {
+    this.calls.push(['setLanguage', language]);
+  }
   setInboxTheme(theme: unknown) {
     this.calls.push(['setInboxTheme', theme]);
   }
@@ -149,8 +153,23 @@ afterEach(() => jest.restoreAllMocks());
 afterAll(() => Kirora.resetForTesting());
 
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
-/** The names of the events that reached the native SDK. */
-const tracked = () => native.calls.filter((c) => c[0] === 'track').map((c) => c[1]);
+/** The events and screen views that reached the native SDK, stored or not. */
+const eventCalls = () => native.calls.filter((c) => c[0] === 'track' || c[0] === 'trackScreenView');
+/** The names of the events the native SDK was given to store. */
+const storedEventNames = () => native.calls.filter((c) => c[0] === 'track' && c[3] !== null).map((c) => c[1]);
+/** The names of the events the native SDK was given only for in-app messages to match. */
+const matchedOnlyEventNames = () => native.calls.filter((c) => c[0] === 'track' && c[3] === null).map((c) => c[1]);
+/** Makes the native setup fail, for the clients made after it. */
+const failSetup = () => {
+  native.configure = async () => {
+    throw Object.assign(new Error('Kirora: apiUrl must use https'), { code: 'CONFIGURE_ERROR' });
+  };
+};
+/** Records the native setups made after it. */
+const recordConfigureCalls = () => {
+  const configure = native.configure.bind(native);
+  native.configure = async (o) => (native.calls.push(['configure']), configure(o));
+};
 /** A client whose beforeSend keeps every event, recording the names it saw. */
 const makeSeeing = (options: Partial<ConstructorParameters<typeof Kirora>[0]> = {}) => {
   const seen: string[] = [];
@@ -184,6 +203,7 @@ test('the native SDK is configured with the options, key trimmed', async () => {
     allowCustomHtml: false,
     hasInAppActionHandler: false,
     colorScheme: null,
+    language: null,
     inboxTheme: null,
     sdkVersion: SDK_VERSION
   });
@@ -207,9 +227,9 @@ test('calls go straight to the native SDK, properties copied as JSON', async () 
 
   expect(native.calls).toEqual([
     ['identify', 'tok'],
-    ['track', 'Order Completed', '{"id":1,"at":"1970-01-01T00:00:00.000Z"}'],
-    ['track', 'No Props', '{}'],
-    ['trackScreenView', 'Home'],
+    ['track', 'Order Completed', '{"id":1,"at":"1970-01-01T00:00:00.000Z"}', '{"id":1,"at":"1970-01-01T00:00:00.000Z"}'],
+    ['track', 'No Props', '{}', '{}'],
+    ['trackScreenView', 'Home', '{"name":"Home"}'],
     ['setTrackingConsent', true],
     ['setPushConsent', false],
     ['onNewPushToken', 't1'],
@@ -243,7 +263,7 @@ test("identify() rejects with the native SDK's error: Kirora's refusal with its 
   expect(setup.message).toBe('Kirora: identify() needs a token or fetchUserToken');
 });
 
-test('beforeSend redacts or drops app events before they reach the native SDK', async () => {
+test('beforeSend decides what is stored; in-app messages match the event as the app tracked it', async () => {
   const k = make({
     beforeSend: (e) => (e.name === 'Secret' ? null : { ...e, properties: { ...e.properties, email: undefined } })
   });
@@ -251,29 +271,68 @@ test('beforeSend redacts or drops app events before they reach the native SDK', 
   k.track('Secret', { x: 1 });
   k.trackScreenView('Home');
   await k.flush();
-  expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'trackScreenView')).toEqual([
-    ['track', 'Signed Up', '{"plan":"pro"}'],
-    // Not as an event: in-app messages for a screen go by this call.
-    ['trackScreenView', 'Home']
+  expect(eventCalls()).toEqual([
+    ['track', 'Signed Up', '{"plan":"pro","email":"a@b.c"}', '{"plan":"pro"}'],
+    ['track', 'Secret', '{"x":1}', null],
+    ['trackScreenView', 'Home', '{"name":"Home"}']
   ]);
 });
 
-test('a screen view beforeSend added to crosses as an event, with what it added', async () => {
-  const k = make({ beforeSend: (e) => ({ ...e, properties: { ...e.properties, plan: 'pro' } }) });
+test('the native SDK learns the screen the app named, whatever beforeSend does to the screen view', async () => {
+  const k = make({
+    beforeSend: (e) => {
+      if (e.properties.name === 'Hidden') return null;
+      if (e.properties.name === 'Bare') return { ...e, properties: {} };
+      return { ...e, properties: { name: 'Renamed', plan: 'pro' } };
+    }
+  });
   k.trackScreenView('Home');
+  k.trackScreenView('Hidden');
+  k.trackScreenView('Bare');
   await k.flush();
-  expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'trackScreenView')).toEqual([
-    ['track', 'Screen Viewed', '{"name":"Home","plan":"pro"}']
+  expect(eventCalls()).toEqual([
+    ['trackScreenView', 'Home', '{"name":"Renamed","plan":"pro"}'],
+    ['trackScreenView', 'Hidden', null],
+    ['trackScreenView', 'Bare', '{}']
   ]);
 });
 
-test('without beforeSend, a refused event still crosses: the native SDK records nothing, and matches in-app messages', async () => {
-  const k = make();
+test('a beforeSend that changes the event it is given changes only what is stored', async () => {
+  const k = make({
+    beforeSend: (e) => {
+      delete e.properties.email;
+      return e;
+    }
+  });
+  k.track('Signed Up', { email: 'a@b.c' });
+  await k.flush();
+  expect(eventCalls()).toEqual([['track', 'Signed Up', '{"email":"a@b.c"}', '{}']]);
+});
+
+test('an event tracked from inside beforeSend is neither stored nor matched', async () => {
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  const k: Kirora = make({
+    beforeSend: (e) => {
+      k.track('Inside');
+      k.trackScreenView('Inside');
+      return e;
+    }
+  });
+  k.track('Outside');
+  await k.flush();
+  expect(eventCalls()).toEqual([['track', 'Outside', '{}', '{}']]);
+});
+
+test.each([
+  ['without', {}],
+  ['with', { beforeSend: (e: BeforeSendEvent) => e }]
+])('%s beforeSend, a refused event is only matched, with nothing to store', async (_, options) => {
+  const k = make(options);
   await k.getState();
   k.setTrackingConsent(false);
   k.track('Cart Opened');
   k.trackScreenView('Cart');
-  expect(native.calls.slice(-3)).toEqual([['setTrackingConsent', false], ['track', 'Cart Opened', '{}'], ['trackScreenView', 'Cart']]);
+  expect(native.calls.slice(-3)).toEqual([['setTrackingConsent', false], ['track', 'Cart Opened', '{}', null], ['trackScreenView', 'Cart', null]]);
 });
 
 test('getPushStatus and setPushEnabled go to the native SDK', async () => {
@@ -417,7 +476,7 @@ test('a choice or event sent just before the client is replaced still reaches th
   await tick();
   expect(native.calls.filter((c) => c[0] === 'setTrackingConsent' || c[0] === 'track')).toEqual([
     ['setTrackingConsent', true],
-    ['track', 'Last', '{}']
+    ['track', 'Last', '{}', '{}']
   ]);
 });
 
@@ -446,7 +505,7 @@ test("a getter that throws in the app's object drops that event, never throws, a
   thenable = false;
   k.track('Fine', { a: 1 });
   await tick();
-  expect(native.calls.filter((c) => c[0] === 'track')).toEqual([['track', 'Fine', '{"a":1}']]);
+  expect(eventCalls()).toEqual([['track', 'Thenable', '{}', null], ['track', 'Fine', '{"a":1}', '{"a":1}']]);
   expect(JSON.stringify(logged.mock.calls)).not.toContain('secret');
 });
 
@@ -559,7 +618,8 @@ test('beforeSend never sees an event while tracking consent is refused', async (
   k.track('Allowed', {});
   await tick();
   expect(seen).toEqual(['Before Setup', 'Allowed']);
-  expect(tracked()).toEqual(['Before Setup', 'Allowed']);
+  expect(storedEventNames()).toEqual(['Before Setup', 'Allowed']);
+  expect(matchedOnlyEventNames()).toEqual(['Refused']);
 });
 
 test("with a remembered refusal, events tracked before setup answers never reach beforeSend", async () => {
@@ -570,7 +630,8 @@ test("with a remembered refusal, events tracked before setup answers never reach
   k.track('Later', {});
   await tick();
   expect(seen).toEqual([]);
-  expect(tracked()).toEqual([]);
+  expect(storedEventNames()).toEqual([]);
+  expect(matchedOnlyEventNames()).toEqual(['Early', 'Later']);
 });
 
 test('calls made while events wait for setup reach the native SDK after them, in call order', async () => {
@@ -593,7 +654,7 @@ test('an event waiting for setup stays with the user who was signed in when it w
   await Promise.all([a, b, out]);
   expect(native.calls.filter((c) => c[0] !== 'getState')).toEqual([
     ['identify', 'A'],
-    ['track', 'Purchase', '{}'],
+    ['track', 'Purchase', '{}', '{}'],
     ['identify', 'B'],
     ['logout']
   ]);
@@ -612,15 +673,14 @@ test('a client replaced before setup answers hands its waiting events to the nat
   first.track('Before Replace', {});
   make();
   await tick();
-  expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'destroy')).toEqual([['track', 'Before Replace', '{}']]);
+  expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'destroy')).toEqual([['track', 'Before Replace', '{}', '{}']]);
 });
 
 test('destroy, then a new client, before setup answers: the event and the stop come before the new setup', async () => {
   const first = make({ beforeSend: (e) => e });
   first.track('Waiting', {});
   first.destroy();
-  const configure = native.configure.bind(native);
-  native.configure = async (o) => (native.calls.push(['configure']), configure(o));
+  recordConfigureCalls();
   make();
   await tick();
   expect(native.calls.map((c) => c[0]).filter((n) => n !== 'setNotificationEvents')).toEqual(['track', 'destroy', 'configure']);
@@ -642,7 +702,7 @@ test('a refusal on the replacing client still keeps the old client\'s waiting ev
   second.setTrackingConsent(false);
   await tick();
   expect(seen).toEqual([]);
-  expect(tracked()).toEqual([]);
+  expect(storedEventNames()).toEqual([]);
 });
 
 test('a refusal made while an earlier client\'s event waits reaches the new client too, before its events', async () => {
@@ -655,7 +715,8 @@ test('a refusal made while an earlier client\'s event waits reaches the new clie
   second.track('After Setup');
   // Once at the call, which the earlier client heard, and again once the new one was set up.
   expect(native.calls.filter((c) => c[0] === 'setTrackingConsent')).toHaveLength(2);
-  expect(tracked()).toEqual(['After Setup']);
+  expect(storedEventNames()).toEqual([]);
+  expect(matchedOnlyEventNames()).toEqual(['Purchase', 'Too Early', 'After Setup']);
 });
 
 test('a refusal made while an event waits for setup keeps that event from beforeSend', async () => {
@@ -665,7 +726,7 @@ test('a refusal made while an event waits for setup keeps that event from before
   await k.getState();
   await tick();
   expect(seen).toEqual([]);
-  expect(tracked()).toEqual([]);
+  expect(storedEventNames()).toEqual([]);
 });
 
 test('events keep their order when consent is given while earlier ones wait for setup', async () => {
@@ -676,7 +737,7 @@ test('events keep their order when consent is given while earlier ones wait for 
   await k.getState();
   k.track('C', {});
   await tick();
-  expect(tracked()).toEqual(['A', 'B', 'C']);
+  expect(storedEventNames()).toEqual(['A', 'B', 'C']);
 });
 
 test('with no consent answer at all, beforeSend sees nothing until consent is given', async () => {
@@ -689,25 +750,108 @@ test('with no consent answer at all, beforeSend sees nothing until consent is gi
   k.track('Granted', {});
   await tick();
   expect(seen).toEqual(['Granted']);
+  expect(matchedOnlyEventNames()).toEqual(['Early']);
+});
+
+test('an event waiting for setup is not stored if tracking was refused meanwhile, even if allowed again', async () => {
+  const { k, seen } = makeSeeing();
+  k.track('Purchase', { email: 'a@b.c' });
+  k.setTrackingConsent(false);
+  k.setTrackingConsent(true);
+  await tick();
+  expect(seen).toEqual([]);
+  expect(storedEventNames()).toEqual([]);
+});
+
+test.each([['at once', true], ['after waiting for setup', false]])(
+  'an event sent %s reaches the native SDK before the calls its beforeSend makes',
+  async (_, isSetUp) => {
+    const k: Kirora = make({
+      beforeSend: (e) => {
+        void k.logout();
+        make();
+        return e;
+      }
+    });
+    recordConfigureCalls();
+    if (isSetUp) await k.getState();
+    k.track('Purchase', {});
+    await tick();
+    expect(native.calls.map((c) => c[0])).toEqual(['track', 'logout', 'configure']);
+  }
+);
+
+test.each([
+  ['throws', () => { throw new Error('app bug'); }],
+  ['drops the event', () => null]
+])('calls made in a beforeSend that then %s still follow the event, once each and in order', async (_, finish) => {
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  let next!: Kirora;
+  const k: Kirora = make({
+    beforeSend: () => {
+      void k.logout();
+      next = make();
+      return finish();
+    }
+  });
+  recordConfigureCalls();
+  await k.getState();
+  k.track('Purchase', {});
+  void next.identify('next');
+  await tick();
+  expect(native.calls).toEqual([['track', 'Purchase', '{}', null], ['logout'], ['configure'], ['identify', 'next']]);
+});
+
+test('an event is not stored if its own beforeSend refuses tracking, even if it allows it again', async () => {
+  const k: Kirora = make({
+    beforeSend: (e) => {
+      k.setTrackingConsent(false);
+      k.setTrackingConsent(true);
+      return e;
+    }
+  });
+  await k.getState();
+  k.track('Purchase', {});
+  expect(eventCalls()).toEqual([['track', 'Purchase', '{}', null]]);
+});
+
+test("a call made while beforeSend's answer is read follows the event too", async () => {
+  const k: Kirora = make({
+    beforeSend: (e) => ({ ...e, get properties() { void k.logout(); return {}; } })
+  });
+  await k.getState();
+  k.track('Purchase', {});
+  await tick();
+  expect(native.calls[0]).toEqual(['track', 'Purchase', '{}', '{}']);
+  expect(native.calls[1]).toEqual(['logout']);
+});
+
+test('after a failed setup, beforeSend sees no event, even once tracking is allowed', async () => {
+  jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  failSetup();
+  const { k, seen } = makeSeeing();
+  await k.getState();
+  k.setTrackingConsent(true);
+  k.track('Purchase', { email: 'a@b.c' });
+  expect(seen).toEqual([]);
+  expect(storedEventNames()).toEqual([]);
 });
 
 test('push permission and status answer unsupported after a failed setup, never reject', async () => {
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
-  native.configure = async () => {
-    throw Object.assign(new Error('Kirora: apiUrl must use https'), { code: 'CONFIGURE_ERROR' });
-  };
+  failSetup();
   const k = make();
   await expect(k.requestPushPermission()).resolves.toBe('unsupported');
   await expect(k.getPushStatus()).resolves.toBe('unsupported');
 });
 
-test("beforeSend's answer that isn't plain JSON is dropped, saying why", async () => {
+test("beforeSend's answer that isn't plain JSON is not stored, saying why", async () => {
   const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
   const k = make({ beforeSend: (e) => ({ ...e, properties: Object.create({ tier: 'gold' }) }) });
   await k.getState();
   k.track('Proto', {});
   await tick();
-  expect(native.calls.filter((c) => c[0] === 'track')).toEqual([]);
+  expect(eventCalls()).toEqual([['track', 'Proto', '{}', null]]);
   expect(String(logged.mock.calls[0][0])).toMatch(/Proto not tracked: beforeSend's answer holds an object .*copy and delete/);
 });
 
@@ -724,9 +868,7 @@ test('the old Android channel option names are reported, not used', async () => 
 
 test('a failed native setup is what identify rejects with', async () => {
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
-  native.configure = async () => {
-    throw Object.assign(new Error('Kirora: apiUrl must use https'), { code: 'CONFIGURE_ERROR' });
-  };
+  failSetup();
   const failure = await make().identify('t').catch((e) => e);
   expect(failure).toBeInstanceOf(KiroraError);
   expect(failure.message).toBe('Kirora: apiUrl must use https');
@@ -894,10 +1036,10 @@ describe('the bridge boundary', () => {
     await tick();
     expect(native.calls.filter((c) => ['setTrackingConsent', 'setPushConsent', 'setPushEnabled'].includes(c[0]))).toEqual([]);
     expect(logged).toHaveBeenCalledWith('[Kirora] setTrackingConsent() takes true or false: the choice is unchanged', '');
-    // A refusal that never happened doesn't hold back events either.
+    // A refusal that never happened doesn't keep events from being stored either.
     k.track('After');
     await tick();
-    expect(tracked()).toEqual(['After']);
+    expect(storedEventNames()).toEqual(['After']);
   });
 
   test('identify() with a token that is not a string rejects without reaching the bridge', async () => {
@@ -969,7 +1111,7 @@ describe('the bridge boundary', () => {
     expect(native.calls).toContainEqual(['destroy']);
   });
 
-  test('a refusal the native SDK failed to take still holds JavaScript\'s events back', async () => {
+  test('a refusal the native SDK failed to take still keeps events from beforeSend and from being stored', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const { k, seen } = makeSeeing();
     native.setTrackingConsent = () => {
@@ -979,10 +1121,10 @@ describe('the bridge boundary', () => {
     k.track('Not Tracked');
     await tick();
     expect(seen).toEqual([]);
-    expect(tracked()).toEqual([]);
+    expect(storedEventNames()).toEqual([]);
   });
 
-  test('without beforeSend too, a refusal the native SDK failed to take stops events and screen views', async () => {
+  test('without beforeSend too, a refusal the native SDK failed to take keeps events and screen views from being stored', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const k = make();
     await k.getState();
@@ -993,7 +1135,7 @@ describe('the bridge boundary', () => {
     k.track('Not Tracked');
     k.trackScreenView('Cart');
     await tick();
-    expect(native.calls.filter((c) => c[0] === 'track' || c[0] === 'trackScreenView')).toEqual([]);
+    expect(eventCalls()).toEqual([['track', 'Not Tracked', '{}', null], ['trackScreenView', 'Cart', null]]);
   });
 
   test('a grant the native SDK failed to take leaves JavaScript as it was', async () => {
@@ -1109,6 +1251,29 @@ describe('in-app messages and the inbox', () => {
     k.setColorScheme(undefined as any);
     expect(native.calls).toEqual([]);
     expect(log).toHaveBeenCalledTimes(3);
+  });
+
+  test("the inbox's language crosses as the app wrote it, and none goes back to the app's own", async () => {
+    const k = make({ language: 'pt-BR' });
+    await k.getState();
+    expect(native.configured?.language).toBe('pt-BR');
+    native.calls = [];
+    k.setLanguage('fr');
+    k.setLanguage('not a language');
+    k.setLanguage(null);
+    k.setLanguage();
+    expect(native.calls).toEqual([['setLanguage', 'fr'], ['setLanguage', 'not a language'], ['setLanguage', null], ['setLanguage', null]]);
+  });
+
+  test("a language that isn't a string is logged and counts as none", async () => {
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const k = make({ language: 5 as any });
+    await k.getState();
+    expect(native.configured?.language).toBeNull();
+    native.calls = [];
+    k.setLanguage(5 as any);
+    expect(native.calls).toEqual([['setLanguage', null]]);
+    expect(log).toHaveBeenCalledTimes(2);
   });
 
   test('its calls reach the native SDK', async () => {
@@ -1311,6 +1476,7 @@ describe('in-app messages and the inbox', () => {
     k.onInAppEvent(() => undefined);
     k.pauseInApp();
     k.setColorScheme('dark');
+    k.setLanguage('fr');
     k.setInboxTheme({ mode: 'dark' });
     expect(native.calls).toEqual([]);
   });

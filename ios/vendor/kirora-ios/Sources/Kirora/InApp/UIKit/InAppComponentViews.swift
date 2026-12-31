@@ -277,13 +277,18 @@ final class InAppComponentBuilder {
             contentUnderClose.append(ContentUnderClose(view: stack, holder: pinned, gap: 0, place: .aside))
         }
         pin(pinned, in: box, margins: true, justify: spans ? .spaceBetween : container.justify, axis: axis)
+        applySizeAndActions(of: container, id: id, to: box)
+        return box
+    }
+
+    /// The size, label and actions a row or column gives its box, scrollable or not.
+    private func applySizeAndActions(of container: Container, id: String?, to box: InAppBoxView) {
         size(box, width: container.width, height: container.height)
         if let actions = container.actions {
             tappable(box, label: container.label, componentId: id, actions: actions)
         } else {
             box.accessibilityLabel = container.label
         }
-        return box
     }
 
     /// A scrollable row (format 6.16): its children at their own widths, scrolling
@@ -303,8 +308,7 @@ final class InAppComponentBuilder {
         ])
         box.addSubview(scroll)
         pinEdges(scroll, to: box.layoutMarginsGuide)
-        size(box, width: container.width, height: container.height)
-        box.accessibilityLabel = container.label
+        applySizeAndActions(of: container, id: id, to: box)
         return box
     }
 
@@ -543,7 +547,8 @@ final class InAppComponentBuilder {
         view.refreshColors()
         let copies = button.actions.contains { if case .copyText = $0 { return true } else { return false } }
         view.onTap = { [weak self, weak view] in
-            if copies { view?.showCopied() }
+            // Nothing is copied by a tap that's ignored.
+            if copies, self?.display?.canRunTappedActions == true { view?.showCopied() }
             self?.display?.activate(componentId ?? "button", button.actions)
         }
         // A link that opens outside the app says so.
@@ -879,6 +884,13 @@ final class InAppTextView: UITextView, UITextViewDelegate {
         fitLongestWord()
     }
 
+    /// Placed a little higher than its layout says, so its words sit in the middle of their
+    /// lines. A text view ignores a negative inset at its top.
+    override var alignmentRectInsets: UIEdgeInsets {
+        let up = textStorage.halfAddedLineHeight(displayScale: traitCollection.displayScale)
+        return UIEdgeInsets(top: up, left: 0, bottom: -up, right: 0)
+    }
+
     /// The last size worked out, and the width it was for: Auto Layout asks many times
     /// each pass, and each answer lays the text out.
     private var measured: (width: CGFloat, size: CGSize)?
@@ -967,6 +979,11 @@ class InAppButton: UIButton {
         round(layer, radius)
         pressedView?.layer.cornerRadius = layer.cornerRadius
         pressedView?.layer.cornerCurve = layer.cornerCurve
+    }
+
+    override func titleRect(forContentRect contentRect: CGRect) -> CGRect {
+        let up = currentAttributedTitle?.halfAddedLineHeight(displayScale: traitCollection.displayScale) ?? 0
+        return super.titleRect(forContentRect: contentRect).offsetBy(dx: 0, dy: -up)
     }
 
     /// As big as its words, wrapped at the width it has: UIButton alone keeps one line's height.

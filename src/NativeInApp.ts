@@ -6,6 +6,7 @@ import {
   inboxMessagesFromNative,
   inboxStateFromNative,
   inboxThemeToNative,
+  languageToNative,
   type NativeInboxTheme
 } from './inApp';
 import { isPlainObject } from './json';
@@ -28,6 +29,7 @@ export interface NativeInAppModule {
   openInbox(): void;
   closeInbox(): void;
   setColorScheme(scheme: KiroraColorScheme): void;
+  setLanguage(language: string | null): void;
   setInboxTheme(theme: NativeInboxTheme | null): void;
   getInboxMessages(): Promise<unknown>;
   fetchNextInboxPage(): Promise<void>;
@@ -46,6 +48,7 @@ export interface NativeInAppOptions {
   allowCustomHtml: boolean;
   hasInAppActionHandler: boolean;
   colorScheme: KiroraColorScheme | null;
+  language: string | null;
   inboxTheme: NativeInboxTheme | null;
 }
 
@@ -95,6 +98,7 @@ export class NativeInApp implements KiroraInAppBackend {
       allowCustomHtml: options.allowCustomHtml === true,
       hasInAppActionHandler: !!handleInAppAction,
       colorScheme: options.colorScheme == null ? null : colorSchemeToNative(options.colorScheme, this.warn),
+      language: languageToNative(options.language, this.warn),
       inboxTheme: inboxThemeToNative(options.inboxTheme, this.warn)
     };
   }
@@ -125,6 +129,12 @@ export class NativeInApp implements KiroraInAppBackend {
     if (this.host.destroyed) return;
     const nativeScheme = colorSchemeToNative(scheme, this.warn);
     if (nativeScheme) this.fire('setColorScheme', () => this.host.native.setColorScheme(nativeScheme));
+  }
+
+  setLanguage(language?: string | null): void {
+    if (this.host.destroyed) return;
+    const nativeLanguage = languageToNative(language, this.warn);
+    this.fire('setLanguage', () => this.host.native.setLanguage(nativeLanguage));
   }
 
   setInboxTheme(theme?: KiroraInboxTheme | null): void {

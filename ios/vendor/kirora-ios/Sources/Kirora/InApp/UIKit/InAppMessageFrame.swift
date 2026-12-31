@@ -19,6 +19,9 @@ final class InAppMessageFrame {
     let progress = UILabel()
     private let close = InAppButton(type: .custom)
     private let closeDisc = UIView()
+    /// Behind the close button is the theme's background, not another colour or a gradient.
+    private var isCloseOnGradient = false
+    private let clip = InAppBoxView()
     private let fade = InAppFadeView()
     /// A box over the app keeps its last buttons in view below the rest, under a rule that
     /// shows while the rest scrolls.
@@ -60,10 +63,10 @@ final class InAppMessageFrame {
             spotlight = layer
         }
 
-        card.apply(Box(backgroundColor: .named("background"), borderRadius: mode == .fullscreen ? 0 : style.theme.borderRadius), style: style)
         // A tooltip's shadow is enough in dark mode.
         card.darkEdge = mode != .tooltip
         card.clipsToBounds = false
+        card.onFillChange = { [weak self] in self?.updateCloseColor() }
         card.translatesAutoresizingMaskIntoConstraints = false
         card.accessibilityViewIsModal = mode.interrupts
         // VoiceOver reads the message in its own language.
@@ -71,9 +74,7 @@ final class InAppMessageFrame {
         host.addSubview(card)
 
         // What scrolls, clipped to the card's corners.
-        let clip = UIView()
         clip.clipsToBounds = true
-        clip.layer.cornerRadius = card.layer.cornerRadius
         card.addSubview(clip)
         pinEdges(clip, to: card)
 
@@ -106,7 +107,7 @@ final class InAppMessageFrame {
                 bar.axis = .horizontal
                 bar.isLayoutMarginsRelativeArrangement = true
                 bar.insetsLayoutMarginsFromSafeArea = false
-                bar.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: beside ? 4 : 0, right: 4)
+                bar.layoutMargins = UIEdgeInsets(top: closeInset, left: closeInset, bottom: beside ? closeInset : 0, right: closeInset)
                 if beside { closeHolder = bar } else { column.addArrangedSubview(bar) }
             }
         }
@@ -153,7 +154,6 @@ final class InAppMessageFrame {
             // When it scrolls, the words fade into the background at the bottom.
             fade.isUserInteractionEnabled = false
             fade.translatesAutoresizingMaskIntoConstraints = false
-            fade.colors = style.background
             column.addSubview(fade)
             NSLayoutConstraint.activate([
                 fade.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
@@ -285,20 +285,44 @@ final class InAppMessageFrame {
         }
     }
 
-    /// The close button's colour on `fill`, the root's own: 80% of whichever of the text and
-    /// the button text stands out more; elsewhere the text at 60%.
-    func setCloseColor(over fill: ColorValue?) {
-        closeDisc.backgroundColor = (style.color(fill) ?? style.background).withAlphaComponent(0.85)
-        guard let fill, fill != .named("background"), let under = style.color(fill) else {
+    /// The card's colour, gradient and corners: the root's own, or the theme's. Set before
+    /// the border, which it clears.
+    func setFill(_ root: Box) {
+        var box = root
+        // A name the theme doesn't have is no colour: never words with nothing behind them.
+        if style.color(box.backgroundColor) == nil { box.backgroundColor = .named("background") }
+        if mode == .fullscreen { box.borderRadius = 0 } else if box.borderRadius == 0 { box.borderRadius = style.theme.borderRadius }
+        card.apply(box, style: style)
+        clip.apply(Box(borderRadius: box.borderRadius), style: style)
+        // Near enough to a gradient's at the foot, as on the web.
+        let background = card.backgroundColor ?? style.background
+        fade.colors = background
+        closeDisc.backgroundColor = background.withAlphaComponent(0.85)
+        // The disc covers a gradient. The card is laid out next, which updates the close's colour.
+        isCloseOnGradient = box.gradient != nil && !closeIsOverContent
+    }
+
+    /// The close button's colour (correction 24), from what's drawn behind its centre: the
+    /// card's gradient there, or the card's colour, which its disc has too. On the theme's
+    /// background as shown now, the text at 60%; on anything else, 80% of whichever of the
+    /// text and the button text stands out more.
+    private func updateCloseColor() {
+        let traits = card.traitCollection
+        func shown(_ color: UIColor) -> RGBA { RGBA(color.resolvedColor(with: traits)) }
+        guard let fill = isCloseOnGradient ? card.fillColor(at: closeCenter) : card.backgroundColor,
+              isCloseOnGradient || shown(fill) != shown(style.background) else {
             close.tintColor = style.text.withAlphaComponent(0.6)
             return
         }
-        let text = style.text, buttonText = style.buttonText
-        close.tintColor = UIColor { traits in
-            let under = under.resolvedColor(with: traits)
-            let a = text.resolvedColor(with: traits), b = buttonText.resolvedColor(with: traits)
-            return (RGBA(a).contrast(with: RGBA(under)) >= RGBA(b).contrast(with: RGBA(under)) ? a : b).withAlphaComponent(0.8)
-        }
+        let behind = shown(fill)
+        let isTextClearer = shown(style.text).contrast(with: behind) >= shown(style.buttonText).contrast(with: behind)
+        close.tintColor = (isTextClearer ? style.text : style.buttonText).withAlphaComponent(0.8)
+    }
+
+    /// The close button's centre in the card, for a mode that draws it on the card itself.
+    private var closeCenter: CGPoint {
+        let fromEdge = closeInset + 44 / 2
+        return CGPoint(x: message.rightToLeft ? fromEdge : card.bounds.width - fromEdge, y: fromEdge)
     }
 
     /// Keeps `buttons` in view below what scrolls; nil for none.

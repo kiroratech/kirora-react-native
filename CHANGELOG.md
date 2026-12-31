@@ -12,6 +12,7 @@
   and `openInboxMessage`.
 - Light and dark mode for in-app messages and the inbox. New option: `colorScheme`. New method:
   `setColorScheme`.
+- The inbox's own words in your app's language. New option: `language`. New method: `setLanguage`.
 - Components: `KiroraPlacement`, `KiroraElement`, `KiroraInboxButton` and `KiroraInbox`.
 - `handleDeepLink` is also asked about links in in-app and inbox messages.
 - Fixed: `identify()`, `logout()`, `setPushConsent()` and `track()` calls made one after the other could

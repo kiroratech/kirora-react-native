@@ -82,6 +82,14 @@ class KiroraSdkModuleTest {
         assertEquals(true, (answer.value as WritableMap).getBoolean("trackingConsent"))
     }
 
+    private fun resolvedState(): WritableMap {
+        val promise = mock(Promise::class.java)
+        module.getState(promise)
+        val state = ArgumentCaptor.forClass(Any::class.java)
+        verify(promise, timeout(10_000)).resolve(state.capture())
+        return state.value as WritableMap
+    }
+
     private fun rejectedCode(call: (Promise) -> Unit): String {
         val promise = mock(Promise::class.java)
         call(promise)
@@ -123,7 +131,7 @@ class KiroraSdkModuleTest {
             putString("accentColor", "orangeish")
         }
         module.configure(options, mock(Promise::class.java))
-        module.track("Bad", "{secret")
+        module.track("Bad", "{secret", "{secret")
         val logs = ShadowLog.getLogsForTag("KiroraSDK").map { it.msg }
         assertTrue(logs.any { it.startsWith("push.smallIcon is ignored") })
         assertTrue(logs.any { it.startsWith("push.accentColor is ignored") })
@@ -140,8 +148,8 @@ class KiroraSdkModuleTest {
 
     @Test
     fun fireAndForgetCallsWithNoClientNeitherThrowNorReject() {
-        module.track("opened", """{"a":1}""")
-        module.trackScreenView("Home")
+        module.track("opened", """{"a":1}""", null)
+        module.trackScreenView("Home", null)
         module.setTrackingConsent(false)
         module.onNewPushToken("fcm-1")
         module.onPushRegistered("fid-1")
@@ -155,6 +163,8 @@ class KiroraSdkModuleTest {
         module.openInbox()
         module.closeInbox()
         module.setColorScheme("dark")
+        module.setLanguage("fr")
+        module.setLanguage(null)
         module.setInboxTheme(null)
         module.openInboxMessage("message", "primary")
         module.setInAppEvents(true, true)
@@ -174,6 +184,7 @@ class KiroraSdkModuleTest {
         options.putBoolean("hasInAppActionHandler", true)
         options.putArray("linkSchemes", JavaOnlyArray.of("myapp", "mailto"))
         options.putString("colorScheme", "light")
+        options.putString("language", "pt-BR")
         options.putMap("inboxTheme", theme)
         val promise = mock(Promise::class.java)
         module.configure(options, promise)
@@ -236,17 +247,37 @@ class KiroraSdkModuleTest {
     @Test
     fun aTrackWithPropertiesThatAreNotJsonStillGoesWithoutThem() {
         configured()
-        module.track("opened", "not json")
+        module.track("opened", "not json", "not json")
+    }
+
+    /** What an event holds as it's recorded goes only to in-app messages: `beforeSend` may have dropped it. */
+    @Test
+    fun onlyWhatBeforeSendLeftIsStored() {
+        configured()
+        module.track("Dropped", """{"email":"ada@example.com"}""", null)
+        module.trackScreenView("Hidden", null)
+        module.track("Emptied", """{"email":"ada@example.com"}""", "{}")
+        module.trackScreenView("Home", """{"name":"Home","plan":"pro"}""")
+        assertEquals(2, queuedEventCount(atLeast = 2))
+        // A refusal empties the queue, which the tests share.
+        module.setTrackingConsent(false)
+        module.setTrackingConsent(true)
+    }
+
+    /** Events are stored in the background: waits until there are [atLeast], up to ten seconds. */
+    private fun queuedEventCount(atLeast: Int): Int {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (true) {
+            val count = resolvedState().getInt("queuedEventCount")
+            if (count >= atLeast || System.nanoTime() > deadline) return count
+            Thread.sleep(20)
+        }
     }
 
     @Test
     fun getStateAfterConfigureResolvesTheSdksSnapshot() {
         configured()
-        val promise = mock(Promise::class.java)
-        module.getState(promise)
-        val state = ArgumentCaptor.forClass(Any::class.java)
-        verify(promise, timeout(10_000)).resolve(state.capture())
-        val map = state.value as WritableMap
+        val map = resolvedState()
         assertEquals(true, map.getBoolean("isInitialized"))
         // Null until the SDK first needs one: reading it never creates one.
         assertTrue(map.hasKey("deviceId"))

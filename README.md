@@ -219,8 +219,7 @@ user and unsent events. Neither is guaranteed.
 
 After `setTrackingConsent(false)`, native code stops tracking and forgets the waiting events.
 Later `track` and `trackScreenView` calls record nothing, but still tell in-app messages which
-event or screen it was, on the device. With `beforeSend`, or if the native call failed, JavaScript
-drops them instead. Data Kirora already accepted is not removed.
+event or screen it was, on the device. Data Kirora already accepted is not removed.
 
 Save marketing consent after `identify()`, and handle failure:
 
@@ -280,8 +279,8 @@ events wait until native tracking consent is known). Return the event, or `null`
 promise or an error also drops it. `context` is empty: native code adds it later, and automatic
 events skip the hook. Keep it free of side effects.
 
-In-app messages see an event as you return it, and never one you drop. Return `Screen Viewed` with
-only its `name`: with other properties, messages for a screen don't know which one is showing.
+`beforeSend` decides what is stored and sent, not which in-app messages show. A message that waits
+for an event sees it as your app tracked it, on the device, even if you change or drop it here.
 
 ## Notifications and links
 
@@ -386,6 +385,21 @@ kirora.setInboxTheme({ colors: { accent: { light: '#2950d9', dark: '#7c9bff' } }
 
 The inbox is light or dark as `colorScheme` says. Set the theme's `mode` only if the inbox should
 look different from your messages.
+
+The inbox's own words, such as "Mark all as read", come in English, French, German, Spanish,
+Portuguese and Arabic. Any other language shows them in English. If your app translates in
+JavaScript, set `language` in the options to the language it is shown in, and call `setLanguage()`
+when the user changes it. The choice isn't saved, so set it each time your app starts:
+
+```ts
+kirora.setLanguage('fr');   // a language tag, such as 'fr' or 'pt-BR'
+kirora.setLanguage(null);   // back to the languages your native app declares
+```
+
+Without `language`, the inbox follows only the languages your native app declares:
+`CFBundleLocalizations` in `Info.plist` on iOS, and `android:localeConfig` in the manifest on
+Android. Most React Native apps declare none, so their inbox is usually in English. `language`
+doesn't change what your messages say.
 
 To draw your own list, listen to the inbox. Show each whole title and body, and offer Delete only
 where `deletable` is true.

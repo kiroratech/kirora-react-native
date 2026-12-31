@@ -195,7 +195,9 @@ final class InAppMessageController: NSObject, InAppDrawing {
         frame.onContentResize = { [weak self] in self?.placement?.messageResized() }
         // Swiped away, up or down, when the banner may be closed.
         if mode == .banner, message.display.closable {
-            card.addGestureRecognizer(BannerSwipe(target: self, action: #selector(swiped(_:))))
+            let swipe = BannerSwipe(target: self, action: #selector(swiped(_:)))
+            swipe.canStart = { [weak self] in self?.display.isOpening == false }
+            card.addGestureRecognizer(swipe)
         }
         card.addGestureRecognizer(HoldRecognizer { [weak self] inside in self?.hold(.touch, inside) })
 
@@ -349,10 +351,10 @@ final class InAppMessageController: NSObject, InAppDrawing {
     /// Draws step `stepId`'s components in place of the last.
     private func draw(_ stepId: String, pinsButtons: Bool = true) {
         guard var step = message.step(stepId) else { return }
-        // The root's border is the frame's, drawn once (not on the content as well).
+        // The root's fill, border and shadow are the frame's to draw, not the content's.
+        frame.setFill(step.root.rootFill)
         frame.setBorder(step.root.rootBorder)
-        frame.setCloseColor(over: step.root.fill)
-        step.root = step.root.withoutBorder
+        step.root = step.root.withoutFrame
         for video in builder.videos { video.pause() }
         for document in builder.html { document.stop() }
         // While its field is still in the message, so it's heard to end.
@@ -396,13 +398,15 @@ final class InAppMessageController: NSObject, InAppDrawing {
         // A slide moves a whole width, the old step out as the new one comes in.
         let width = content.bounds.width
         let shift: CGFloat = motion == .slide ? (back ? -width : width) * (message.rightToLeft ? -1 : 1) : 0
-        stepView?.alpha = motion == .slide ? 1 : 0
+        // The root's own opacity, which the step ends at.
+        let opacity = stepView?.alpha ?? 1
+        stepView?.alpha = motion == .slide ? opacity : 0
         stepView?.transform = CGAffineTransform(translationX: shift, y: 0)
         frame.clipsSteps(true)
         Transition.run(Transition.step, Transition.stepCurve, {
             old.alpha = motion == .slide ? 1 : 0
             old.transform = CGAffineTransform(translationX: -shift, y: 0)
-            self.stepView?.alpha = 1
+            self.stepView?.alpha = opacity
             self.stepView?.transform = .identity
         }, completion: {
             old.removeFromSuperview()
@@ -606,6 +610,17 @@ private final class HoldRecognizer: UIGestureRecognizer, UIGestureRecognizerDele
 /// A banner's swipe away. A drag in something inside it that scrolls, such as a carousel,
 /// scrolls it: the swipe waits for that scroll to fail first.
 final class BannerSwipe: UIPanGestureRecognizer {
+    /// Asked as a finger lands: one that lands as the banner opens never swipes it.
+    var canStart: () -> Bool = { true }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard canStart() else {
+            state = .failed
+            return
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
     override func shouldRequireFailure(of other: UIGestureRecognizer) -> Bool {
         guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer, scroll.isScrollEnabled,
               let view, scroll.isDescendant(of: view) else { return false }

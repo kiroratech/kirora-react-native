@@ -32,6 +32,13 @@ export function colorSchemeToNative(scheme: KiroraColorScheme, warn: (message: s
   return null;
 }
 
+/** `language`, or null when there is none. One that isn't a string is `warn`ed about and counts as none; the native SDK does the same for an invalid tag. */
+export function languageToNative(language: string | null | undefined, warn: (message: string) => void): string | null {
+  if (typeof language === 'string') return language;
+  if (language != null) warn("language ignored: it must be a language tag, such as 'fr' or 'pt-BR'");
+  return null;
+}
+
 /**
  * `theme` for the bridge, which needs exact types: a value of the wrong type is left out and
  * `warn`ed about, and the rest still apply. The native SDK checks the colours, names and ranges.

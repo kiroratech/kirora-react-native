@@ -25,6 +25,10 @@ extension KiroraSdkModule {
         current()?.setColorScheme(scheme)
     }
 
+    /// Nil goes back to the languages the app declares.
+    @objc(setLanguage:)
+    func setLanguage(_ language: String?) { current()?.setLanguage(language) }
+
     /// Nil goes back to the workspace's look.
     @objc(setInboxTheme:)
     func setInboxTheme(_ theme: NSDictionary?) {

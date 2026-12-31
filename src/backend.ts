@@ -65,6 +65,7 @@ export interface KiroraInAppBackend {
   openInbox(): void;
   closeInbox(): void;
   setColorScheme(scheme: KiroraColorScheme): void;
+  setLanguage(language?: string | null): void;
   setInboxTheme(theme?: KiroraInboxTheme | null): void;
   openInboxMessage(messageId: string, button?: KiroraInboxButtonType): void;
   showMessage(campaignId: string): Promise<void>;

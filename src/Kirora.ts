@@ -225,6 +225,15 @@ export class Kirora {
     this.backend.inApp.setColorScheme(scheme);
   }
 
+  /**
+   * Replaces `language`, such as when the user picks another one in your app. An open inbox changes
+   * at once. With no language, or one that isn't a language tag, the inbox goes back to the languages
+   * your native app declares. It isn't saved: set it each time the app starts.
+   */
+  setLanguage(language?: string | null): void {
+    this.backend.inApp.setLanguage(language);
+  }
+
   /** Replaces `inboxTheme`. With no theme, the inbox goes back to the workspace's look. */
   setInboxTheme(theme?: KiroraInboxTheme | null): void {
     this.backend.inApp.setInboxTheme(theme);

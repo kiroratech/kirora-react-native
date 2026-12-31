@@ -15,7 +15,7 @@ import React
 ///   `KiroraNotificationClicked` while JavaScript listens. Taps from before that are held by
 ///   the SDK (the latest ten) and delivered when it does.
 ///
-/// `beforeSend` runs in JavaScript before `track` is called; the APNs token and the push
+/// `beforeSend` runs in JavaScript, before `track` is called. The APNs token and the push
 /// callbacks reach the SDK by themselves (see `KiroraSdkLaunch`).
 @objc(KiroraSdk)
 final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
@@ -123,6 +123,7 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
             allowCustomHtml: flag("allowCustomHtml"),
             handleInAppAction: handleInAppAction,
             colorScheme: string("colorScheme").flatMap(KiroraColorScheme.init(rawValue:)) ?? .system,
+            language: string("language"),
             inboxTheme: (options["inboxTheme"] as? [String: Any]).map(Self.inboxTheme)
         )
         // Process-wide in the SDK, like taps: they reach it through iOS, not a client.
@@ -187,21 +188,28 @@ final class KiroraSdkModule: RCTEventEmitter, @unchecked Sendable {
         }
     }
 
-    @objc(track:propertiesJson:)
-    func track(_ name: String, propertiesJson: String) {
-        guard let kirora = current() else { return }
-        // A JSON object from JavaScript, already through beforeSend there.
-        let properties = propertiesJson.data(using: .utf8)
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        if properties == nil {
-            locked { log }.error("\(name) is tracked without its properties: they can't be read")
-        }
-        kirora.track(name, properties: properties ?? [:])
+    /// In-app messages match `propertiesJson`, the event as the app recorded it. Only
+    /// `storedPropertiesJson`, as `beforeSend` left it, is stored and sent; if nil, nothing is.
+    @objc(track:propertiesJson:storedPropertiesJson:)
+    func track(_ name: String, propertiesJson: String, storedPropertiesJson: String?) {
+        current()?.track(
+            name, properties: eventProperties(propertiesJson, of: name),
+            storedProperties: storedPropertiesJson.map { eventProperties($0, of: name) }
+        )
     }
 
-    @objc(trackScreenView:)
-    func trackScreenView(_ name: String) {
-        current()?.trackScreenView(name)
+    @objc(trackScreenView:storedPropertiesJson:)
+    func trackScreenView(_ name: String, storedPropertiesJson: String?) {
+        current()?.trackScreenView(name, storedProperties: storedPropertiesJson.map { eventProperties($0, of: name) })
+    }
+
+    /// A JSON object from JavaScript; empty, and logged, when it can't be read.
+    private func eventProperties(_ json: String, of name: String) -> [String: Any] {
+        if let properties = json.data(using: .utf8).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) {
+            return properties
+        }
+        locked { log }.error("\(name) is tracked without its properties: they can't be read")
+        return [:]
     }
 
     @objc(setTrackingConsent:)

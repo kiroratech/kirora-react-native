@@ -12,8 +12,8 @@ RCT_EXTERN_METHOD(identify:(NSString *)token
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(logout:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
-RCT_EXTERN_METHOD(track:(NSString *)name propertiesJson:(NSString *)propertiesJson)
-RCT_EXTERN_METHOD(trackScreenView:(NSString *)name)
+RCT_EXTERN_METHOD(track:(NSString *)name propertiesJson:(NSString *)propertiesJson storedPropertiesJson:(nullable NSString *)storedPropertiesJson)
+RCT_EXTERN_METHOD(trackScreenView:(NSString *)name storedPropertiesJson:(nullable NSString *)storedPropertiesJson)
 RCT_EXTERN_METHOD(setTrackingConsent:(BOOL)granted)
 RCT_EXTERN_METHOD(setPushConsent:(BOOL)granted
                   resolver:(RCTPromiseResolveBlock)resolve
@@ -39,6 +39,7 @@ RCT_EXTERN_METHOD(showMessage:(NSString *)campaignId
 RCT_EXTERN_METHOD(openInbox)
 RCT_EXTERN_METHOD(closeInbox)
 RCT_EXTERN_METHOD(setColorScheme:(NSString *)scheme)
+RCT_EXTERN_METHOD(setLanguage:(NSString *)language)
 RCT_EXTERN_METHOD(setInboxTheme:(NSDictionary *)theme)
 RCT_EXTERN_METHOD(getInboxMessages:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(fetchNextInboxPage:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
